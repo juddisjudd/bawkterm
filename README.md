@@ -1,7 +1,7 @@
 # bawkterm
 
 [![Latest release](https://img.shields.io/github/v/release/juddisjudd/bawkterm?style=flat-square&label=release)](https://github.com/juddisjudd/bawkterm/releases/latest)
-[![Downloads](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjuddisjudd%2Fbawkterm%2Fbadges%2Fdownloads.json&style=flat-square)](https://github.com/juddisjudd/bawkterm/releases)
+[![Downloads](https://img.shields.io/github/downloads/juddisjudd/bawkterm/total?style=flat-square&label=downloads)](https://github.com/juddisjudd/bawkterm/releases)
 [![AUR](https://img.shields.io/aur/version/bawkterm-bin?style=flat-square&label=AUR)](https://aur.archlinux.org/packages/bawkterm-bin)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat-square)
 [![License](https://img.shields.io/github/license/juddisjudd/bawkterm?style=flat-square)](LICENSE)
