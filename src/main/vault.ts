@@ -60,8 +60,8 @@ export function deriveKey(password: string, kdf: KdfParams): Promise<Buffer> {
 }
 
 // on Linux without a keyring Electron falls back to a fixed built-in key, which protects nothing
-function osEncryptionAvailable(): boolean {
-  if (!safeStorage.isEncryptionAvailable()) return false
+async function osEncryptionAvailable(): Promise<boolean> {
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) return false
   if (process.platform !== 'linux') return true
   return !['basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend())
 }
@@ -157,11 +157,11 @@ export class Vault {
     return existsSync(this.file)
   }
 
-  status(): VaultStatus {
+  async status(): Promise<VaultStatus> {
     return {
       state: this.data ? 'unlocked' : this.exists ? 'locked' : 'none',
       remembered: existsSync(this.rememberFile),
-      canRemember: osEncryptionAvailable()
+      canRemember: await osEncryptionAvailable()
     }
   }
 
@@ -193,17 +193,22 @@ export class Vault {
 
   async tryAutoUnlock(): Promise<boolean> {
     if (this.data || !existsSync(this.rememberFile) || !this.exists) return false
-    if (!osEncryptionAvailable()) return false
+    if (!(await osEncryptionAvailable())) return false
+    let reEncrypt = false
     try {
-      const key = Buffer.from(safeStorage.decryptString(await fs.readFile(this.rememberFile)), 'base64')
+      const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(await fs.readFile(this.rememberFile))
+      const key = Buffer.from(result, 'base64')
       const file = await this.readFile()
       if (file.version === 1) await this.openLegacy(file, key)
       else this.openWithKey(file, key)
-      return true
+      reEncrypt = shouldReEncrypt
     } catch {
       await fs.rm(this.rememberFile, { force: true })
       return false
     }
+    // a file from the deprecated sync encryptor still opens, but Electron asks for it to be rewritten
+    if (reEncrypt) await this.setRemember(true).catch(() => {})
+    return true
   }
 
   async create(password: string, remember: boolean): Promise<VaultData> {
@@ -294,8 +299,9 @@ export class Vault {
       return
     }
     if (!this.key) throw new Error('Vault is locked')
-    if (!osEncryptionAvailable()) throw new Error('No system keyring is available to hold the vault key')
-    await writeFileAtomic(this.rememberFile, safeStorage.encryptString(this.key.toString('base64')))
+    const key = this.key.toString('base64')
+    if (!(await osEncryptionAvailable())) throw new Error('No system keyring is available to hold the vault key')
+    await writeFileAtomic(this.rememberFile, await safeStorage.encryptStringAsync(key))
   }
 
   // a new password also gets a new vault key, so old copies of the vault file, its backup and every other
