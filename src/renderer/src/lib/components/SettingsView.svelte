@@ -460,7 +460,7 @@
         <div class="checks">
           <Checkbox checked={s.autoReconnect} label="reconnect automatically when a connection drops" onchange={(v) => set('autoReconnect', v)} />
           <Checkbox checked={s.restoreTabs} label="reopen my tabs when bawkterm starts" onchange={(v) => set('restoreTabs', v)} />
-          <Checkbox checked={s.checkHosts} label="show which hosts answer (checks their port each minute while the host list is open)" onchange={(v) => set('checkHosts', v)} />
+          <Checkbox checked={s.checkHosts} label="show which hosts answer (checks their port while the host list is open)" onchange={(v) => set('checkHosts', v)} />
         </div>
         <h3>import and export</h3>
         <div class="row">

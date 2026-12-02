@@ -35,21 +35,36 @@
   // every vault change replaces the settings object, which must not start another round of checks
   const checkHosts = $derived(app.settings.checkHosts)
 
-  // checks run only while this page is in front, and again each minute
+  // checks run only while this page is in front, and again each minute; the main process skips hosts it saw answer recently
   $effect(() => {
     void probeKey
     if (!checkHosts || app.active !== 'home') return
+    let last = 0
     const run = (): void => {
       if (document.hidden) return
+      last = Date.now()
       window.api.hosts.probe().then((r) => (reach = r), () => {})
+    }
+    const onVisible = (): void => {
+      if (Date.now() - last >= REACH_EVERY_MS) run()
     }
     run()
     const timer = setInterval(run, REACH_EVERY_MS)
-    return () => clearInterval(timer)
+    window.addEventListener('online', run)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearInterval(timer)
+      window.removeEventListener('online', run)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   })
 
-  function reachTitle(r: HostReach): string {
-    return r.up ? `reachable · ${r.ms} ms` : `not reachable: ${r.reason}`
+  const REACH_DOT = { up: 'connected', 'port-only': 'partial', down: 'down' } as const
+
+  function reachTitle(h: Host, r: HostReach): string {
+    if (r.state === 'down') return `not reachable: ${r.reason}`
+    if (r.state === 'port-only') return `port ${h.port} answers, but SSH does not: ${r.reason}`
+    return r.live ? 'reachable · you are connected' : `reachable · ${r.ms} ms`
   }
 
   function auth(h: Host): string[] {
@@ -194,7 +209,7 @@
           >
             <span class="marker">{h.kind === 'rdp' ? '[#]' : '[>]'}</span>
             <span class="label"
-              >{#if reach[h.id]}<span class={['dot', reach[h.id].up ? 'connected' : 'down']} title={reachTitle(reach[h.id])}
+              >{#if reach[h.id]}<span class={['dot', REACH_DOT[reach[h.id].state]]} title={reachTitle(h, reach[h.id])}
                 ></span>{:else if checkHosts}<span class="dot unchecked"></span>{/if}{h.label || h.address}</span
             >
             <span class="addr">{userAt(h)}</span>
@@ -373,6 +388,10 @@
   .dot.down {
     border: 1.5px solid var(--danger);
     background: none;
+  }
+  .dot.partial {
+    border: 1.5px solid var(--warning);
+    background: linear-gradient(90deg, var(--warning) 50%, transparent 50%);
   }
   .dot.unchecked {
     visibility: hidden;

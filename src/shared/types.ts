@@ -103,8 +103,10 @@ export interface Host {
 }
 
 export interface HostReach {
-  up: boolean
+  // port-only: the port takes connections but no SSH server greets on it
+  state: 'up' | 'port-only' | 'down'
   ms?: number
+  live?: boolean
   reason?: string
 }
 

@@ -19,6 +19,8 @@ import { expandHome } from '../import/text'
 import { isEncryptedKeyError, parsePrivateKey, parsePublicBlob, readKeyFile, sameKey } from '../keys'
 import { isPpk, ppkToOpenSsh } from '../ppk'
 import { AllAgents, ForwardedAgent, agentPaths } from './agent'
+import { trackLive } from '../reach'
+import { openTcp } from '../tcp'
 import type { Vault } from '../vault'
 
 export type Ask = (req: Omit<PromptRequest, 'id' | 'sessionId'>) => Promise<PromptResponse | null>
@@ -337,11 +339,12 @@ function makeAuthHandler(r: Resolved, ctx: ConnectContext, hooks: AuthHooks) {
   }
 }
 
-function connectOne(r: Resolved, ctx: ConnectContext, sock?: Duplex): Promise<Client> {
+function connectOne(r: Resolved, ctx: ConnectContext, sock: Duplex): Promise<Client> {
   return new Promise((resolve, reject) => {
     const client = new Client()
     let settled = false
     let cancelled = false
+    let handshook = false
     let pendingPassword: string | undefined
 
     let timer: NodeJS.Timeout | undefined
@@ -394,19 +397,22 @@ function connectOne(r: Resolved, ctx: ConnectContext, sock?: Duplex): Promise<Cl
       }
       resolve(client)
     })
-    client.on('error', (err: Error & { level?: string }) => {
+    // a server that hangs up before key exchange is usually refusing this address for a while, not down
+    const turnedAway = (): Error =>
+      new Error(
+        `${r.address}:${r.port} closed the connection before SSH started. The server may be limiting connections from your address (fail2ban, sshguard, MaxStartups or PerSourcePenalties).`
+      )
+    client.once('handshake', () => (handshook = true))
+    client.on('error', (err: Error & { level?: string; code?: string }) => {
       if (err.level === 'agent') ctx.onProgress?.('SSH agent unavailable, trying other methods')
-      else fail(friendlyError(err, r))
+      else fail(!handshook && err.code === 'ECONNRESET' ? turnedAway() : friendlyError(err, r))
     })
-    client.on('close', () => fail(new Error(`Connection to ${r.address} closed during setup`)))
+    client.on('close', () => fail(handshook ? new Error(`Connection to ${r.address} closed during setup`) : turnedAway()))
 
     const settings = ctx.vault.get().settings
     const forwarded = r.agentForward ? new ForwardedAgent(agentPaths()) : undefined
-    ctx.onProgress?.(`Connecting to ${r.address}:${r.port}`)
     arm()
     client.connect({
-      host: sock ? undefined : r.address,
-      port: sock ? undefined : r.port,
       sock,
       username: r.username,
       readyTimeout: 0,
@@ -465,7 +471,7 @@ export async function connect(target: ConnectTarget, ctx: ConnectContext, seen: 
   await askUsername(r, ctx)
 
   let jump: Connection | undefined
-  let sock: Duplex | undefined
+  let sock: Duplex
   if (r.jump) {
     jump = await connect(r.jump, ctx, r.hostId ? [...seen, r.hostId] : seen)
     ctx.onProgress?.(`Tunnelling through ${jump.label}`)
@@ -475,10 +481,24 @@ export async function connect(target: ConnectTarget, ctx: ConnectContext, seen: 
       closeConnection(jump)
       throw new Error(`Jump host ${jump.label} could not reach ${r.address}:${r.port}: ${(err as Error).message}`)
     }
+  } else {
+    ctx.onProgress?.(`Connecting to ${r.address}:${r.port}`)
+    try {
+      sock = await openTcp(r.address, r.port, { timeoutMs: READY_TIMEOUT, signal: ctx.signal })
+    } catch (err) {
+      if (ctx.signal.aborted) throw new CancelledError()
+      throw friendlyError(err as Error, r)
+    }
+  }
+  if (ctx.signal.aborted) {
+    sock.destroy()
+    if (jump) closeConnection(jump)
+    throw new CancelledError()
   }
 
   try {
     const client = await connectOne(r, ctx, sock)
+    if (!jump) trackLive(r.address, r.port, client)
     if (r.hostId) {
       void ctx.vault.mutate((d) => {
         const host = d.hosts.find((h) => h.id === r.hostId)
