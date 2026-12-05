@@ -74,7 +74,15 @@ Everything is on the [Releases](https://github.com/juddisjudd/bawkterm/releases)
 
 ### Windows
 
-Download `bawkterm-<version>-setup.exe` and run it. The installer is not code-signed yet, so Windows SmartScreen asks once: **More info → Run anyway**.
+Install with the Windows Package Manager:
+
+```
+winget install juddisjudd.bawkterm
+```
+
+Or download `bawkterm-<version>-setup.exe` from Releases and run it. The installer is not code-signed yet, so Windows SmartScreen asks once: **More info → Run anyway**.
+
+The winget package can trail the latest release by a few days. The installed app updates itself either way.
 
 ### macOS
 
@@ -227,6 +235,7 @@ The script refuses a dirty tree or a branch other than `main`. It bumps `package
 2. Builds the Windows installer, every Linux package and the macOS disk images in parallel.
 3. Publishes one GitHub Release with all files, `SHA256SUMS.txt` and notes from the commits since the last tag.
 4. Updates the AUR package, if an AUR key is configured (see [packaging/aur](packaging/aur/README.md)).
+5. Opens a pull request to [winget-pkgs](https://github.com/microsoft/winget-pkgs) with `wingetcreate`, if a `WINGET_TOKEN` secret is configured (a classic personal access token with the `public_repo` scope).
 
 ## Shortcuts
 

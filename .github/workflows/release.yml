@@ -187,3 +187,24 @@ jobs:
           git diff --cached --quiet && exit 0
           git commit -m "Update to $version"
           git push origin HEAD:master
+
+  winget:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: publish
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Submit the winget update
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        shell: pwsh
+        run: |
+          if (-not $env:WINGET_TOKEN) {
+            Write-Output "::notice::WINGET_TOKEN is not set, so the winget package was not updated."
+            exit 0
+          }
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:GITHUB_REF_NAME/bawkterm-$version-setup.exe"
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          ./wingetcreate.exe update juddisjudd.bawkterm --version $version --urls "$url|x64|user" "$url|x64|machine" --submit --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
