@@ -154,6 +154,7 @@ async function assertWritable(folder: string): Promise<void> {
 
 export class SyncEngine {
   private running: Promise<void> | null = null
+  private generation = 0
   private again = false
   private rejections = 0
   private debounce?: NodeJS.Timeout
@@ -194,6 +195,7 @@ export class SyncEngine {
     const config = data?.sync.config
     this.watch(config && isFolder(config) ? config : null)
     if (!data || !config) {
+      this.generation++
       clearTimeout(this.debounce)
       clearTimeout(this.retry)
       this.active = false
@@ -252,6 +254,8 @@ export class SyncEngine {
     if (!this.vault.unlocked) return
     const config = this.vault.get().sync.config
     if (!config) return
+    const gen = this.generation
+    const stale = (): boolean => gen !== this.generation || !this.vault.unlocked || !sameTarget(this.vault.get().sync.config, config)
     this.lastRun = Date.now()
     this.emit('syncing')
     try {
@@ -259,6 +263,7 @@ export class SyncEngine {
       const transport = transportFor(config)
 
       const pulled = await transport.pull(this.vault.get().sync)
+      if (stale()) return
       // several device files in a folder can hold the same item; only its newest copy is merged, a deletion winning ties
       const newest = new Map<string, Payload>()
       let unreadable = 0
@@ -305,6 +310,7 @@ export class SyncEngine {
         })
       }
 
+      if (stale()) return
       const changes = new Map(pendingChanges(this.vault.get()).map((c) => [cipher.id(c.rkey), c]))
       const records: WireRecord[] = [...changes].map(([id, c]) => ({
         id,
@@ -313,12 +319,14 @@ export class SyncEngine {
         blob: cipher.seal(id, { k: c.rkey, v: c.value, t: c.updatedAt })
       }))
       const lost = new Set(records.length ? await transport.push(records) : [])
+      if (stale()) return
       const accepted = [...changes].filter(([id]) => !lost.has(id)).map(([, c]) => c)
       const rejected = [...changes].filter(([id]) => lost.has(id)).map(([, c]) => c.rkey)
 
       // written after this device's own items, so bawkterm 0.4 devices that sample the first record can still join
       const marking = !this.vault.get().sync.marked
       if (marking) await transport.mark(cipher.sealMarker())
+      if (stale()) return
 
       this.lastSyncAt = Date.now()
       if (accepted.length || rejected.length || marking || this.vault.get().sync.lastError) {
@@ -344,12 +352,14 @@ export class SyncEngine {
           d.sync.lastError = undefined
         })
       }
+      if (stale()) return
       // a server that rejects every push would otherwise loop forever re-pulling everything
       if (this.again && ++this.rejections > 2) throw new Error('The sync server keeps rejecting changes from this device')
       this.failures = 0
       clearTimeout(this.retry)
       this.emit('idle')
     } catch (err) {
+      if (stale()) return
       const message = (err as Error).message
       if (this.vault.unlocked && this.vault.get().sync.lastError !== message) {
         await this.vault
@@ -370,6 +380,7 @@ export class SyncEngine {
   }
 
   private async start(config: SyncConfig): Promise<void> {
+    this.generation++
     await this.vault.mutate((d) => {
       d.sync = { ...emptySync(), config }
     })
@@ -442,6 +453,7 @@ export class SyncEngine {
   }
 
   async disconnect(): Promise<void> {
+    this.generation++
     await this.vault.mutate((d) => {
       d.sync = emptySync()
     })

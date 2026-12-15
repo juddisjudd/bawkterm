@@ -10,7 +10,7 @@
   }: { title: string; onclose: () => void; children: Snippet; footer?: Snippet } = $props()
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && !document.querySelector('.backdrop') && onclose()} />
+<svelte:window onkeydown={(e) => e.key === 'Escape' && !document.querySelector('.backdrop, .menu') && onclose()} />
 
 <div class="scrim" role="presentation" onmousedown={onclose}></div>
 <aside class="drawer" aria-label={title}>

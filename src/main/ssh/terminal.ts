@@ -68,12 +68,12 @@ export class Terminals {
       })
     } catch (err) {
       if (session.conn) closeConnection(session.conn)
-      this.sessions.delete(sessionId)
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
       if (err instanceof CancelledError) {
-        this.status(sessionId, 'closed', 'Cancelled')
+        if (!session.closed) this.status(sessionId, 'closed', 'Cancelled')
         return
       }
-      this.status(sessionId, 'error', (err as Error).message)
+      if (!session.closed) this.status(sessionId, 'error', (err as Error).message)
       throw err
     }
 
@@ -109,7 +109,7 @@ export class Terminals {
     session.flushScheduled = true
     setImmediate(() => {
       session.flushScheduled = false
-      if (!session.queue.length) return
+      if (session.closed || !session.queue.length) return
       const data = session.queue.length === 1 ? session.queue[0] : Buffer.concat(session.queue)
       session.queue = []
       this.send('ssh:data', session.id, new Uint8Array(data))
@@ -119,8 +119,9 @@ export class Terminals {
   private finish(session: Session, message: string): void {
     if (session.closed) return
     session.closed = true
+    session.queue = []
     this.logs.close(session.id)
-    this.sessions.delete(session.id)
+    if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
     if (session.conn) closeConnection(session.conn)
     const dropped = !session.exited && !session.userClosed
     this.status(session.id, 'closed', dropped && message === 'Session ended' ? 'Connection lost' : message, dropped)

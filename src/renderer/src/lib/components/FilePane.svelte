@@ -73,32 +73,54 @@
   let pathInput = $state('')
   let filter = $state('')
   let listEl = $state<HTMLDivElement>()
+  let scrollTop = $state(0)
+  let viewportHeight = $state(600)
   let loadSeq = 0
 
+  const ROW_HEIGHT = 26
+  const OVERSCAN = 12
+  const nameCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
   const isDirLike = (e: FileEntry): boolean => e.kind === 'dir' || e.linkDir
 
-  const visible = $derived(
-    entries
+  const visible = $derived.by(() => {
+    const needle = filter.toLowerCase()
+    return entries
       .filter((e) => showHidden || !e.name.startsWith('.'))
-      .filter((e) => !filter || e.name.toLowerCase().includes(filter.toLowerCase()))
+      .filter((e) => !needle || e.name.toLowerCase().includes(needle))
       .sort((a, b) => {
         const d = Number(isDirLike(b)) - Number(isDirLike(a))
         if (d) return d
         const v =
           sortKey === 'name'
-            ? a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+            ? nameCollator.compare(a.name, b.name)
             : sortKey === 'size'
               ? a.size - b.size
               : a.mtime - b.mtime
         return v * sortDir
       })
-  )
+  })
 
-  const selectedEntries = $derived(visible.filter((e) => selected.includes(e.path)))
+  const selectedSet = $derived(new Set(selected))
+  const removingSet = $derived(new Set(removing))
+  const selectedEntries = $derived(visible.filter((e) => selectedSet.has(e.path)))
   const favoriteNames = $derived(favoriteLabels(marks?.favorites ?? []))
+  const startRow = $derived(Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN))
+  const endRow = $derived(Math.min(visible.length, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN))
+  const visibleSlice = $derived(visible.slice(startRow, endRow))
+
+  $effect(() => {
+    const el = listEl
+    if (!el) return
+    viewportHeight = el.clientHeight || 600
+    const observer = new ResizeObserver(() => {
+      viewportHeight = el.clientHeight || 600
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  })
 
   export async function refresh(): Promise<void> {
-    if (disabled || path === undefined) return
+    if (disabled || path === undefined || (side === 'remote' && !path)) return
     const seq = ++loadSeq
     const target = path
     loading = true
@@ -107,7 +129,8 @@
       const result = await list(target)
       if (seq !== loadSeq) return
       entries = result
-      selected = selected.filter((p) => result.some((e) => e.path === p))
+      const present = new Set(result.map((e) => e.path))
+      selected = selected.filter((p) => present.has(p))
     } catch (err) {
       if (seq !== loadSeq) return
       error = (err as Error).message
@@ -123,6 +146,8 @@
     filter = ''
     selected = []
     anchor = -1
+    scrollTop = 0
+    if (listEl) listEl.scrollTop = 0
     void refresh()
   })
 
@@ -273,7 +298,12 @@
       if (visible[next]) {
         selected = [visible[next].path]
         anchor = next
-        listEl?.querySelectorAll('.row')[next]?.scrollIntoView({ block: 'nearest' })
+        if (listEl) {
+          const top = next * ROW_HEIGHT
+          const bottom = top + ROW_HEIGHT
+          if (top < listEl.scrollTop) listEl.scrollTop = top
+          else if (bottom > listEl.scrollTop + listEl.clientHeight) listEl.scrollTop = bottom - listEl.clientHeight
+        }
       }
     } else if (e.key === 'Enter' && selectedEntries.length === 1) {
       activate(selectedEntries[0])
@@ -302,7 +332,7 @@
   }
 
   function dragstart(e: DragEvent, entry: FileEntry): void {
-    const paths = selected.includes(entry.path) ? selectedEntries.map((x) => x.path) : [entry.path]
+    const paths = selectedSet.has(entry.path) ? selectedEntries.map((x) => x.path) : [entry.path]
     e.dataTransfer?.setData(DRAG_TYPE, JSON.stringify({ side, paths }))
     if (e.dataTransfer) e.dataTransfer.effectAllowed = 'copy'
   }
@@ -403,6 +433,7 @@
     tabindex="0"
     aria-multiselectable="true"
     bind:this={listEl}
+    onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
     {onkeydown}
     oncontextmenu={paneMenu}
     ondragover={dragover}
@@ -415,12 +446,18 @@
     {:else if !loading && !visible.length && !disabled}
       <p class="state muted">empty folder</p>
     {/if}
-    {#each visible as entry, i (entry.path)}
+    {#if startRow > 0}
+      <div class="spacer" style:height="{startRow * ROW_HEIGHT}px"></div>
+    {/if}
+    {#each visibleSlice as entry, offset (entry.path)}
+      {@const i = startRow + offset}
+      {@const isSelected = selectedSet.has(entry.path)}
+      {@const isRemoving = removingSet.has(entry.path)}
       <div
-        class={['row', side === 'remote' && 'remote', selected.includes(entry.path) && 'selected', removing.includes(entry.path) && 'removing']}
+        class={['row', side === 'remote' && 'remote', isSelected && 'selected', isRemoving && 'removing']}
         role="option"
         tabindex="-1"
-        aria-selected={selected.includes(entry.path)}
+        aria-selected={isSelected}
         draggable="true"
         ondragstart={(e) => dragstart(e, entry)}
         onmousedown={(e) => e.button === 0 && select(e, entry, i)}
@@ -431,11 +468,14 @@
           {#if isDirLike(entry)}<Folder size={14} class="icon dir" />{:else if entry.kind === 'link'}<FileSymlink size={14} class="icon" />{:else}<FileIcon size={14} class="icon" />{/if}
           <span class="text">{visibleName(entry.name)}</span>
         </span>
-        <span class="num muted">{removing.includes(entry.path) ? 'deleting' : isDirLike(entry) ? '' : bytes(entry.size)}</span>
+        <span class="num muted">{isRemoving ? 'deleting' : isDirLike(entry) ? '' : bytes(entry.size)}</span>
         <span class="muted">{date(entry.mtime)}</span>
         {#if side === 'remote'}<span class="muted">{mode(entry.mode)}</span>{/if}
       </div>
     {/each}
+    {#if endRow < visible.length}
+      <div class="spacer" style:height="{(visible.length - endRow) * ROW_HEIGHT}px"></div>
+    {/if}
   </div>
 
   {#if overlay}
@@ -567,6 +607,9 @@
     padding: 4px;
     overflow-y: auto;
     outline: none;
+  }
+  .spacer {
+    pointer-events: none;
   }
   .row {
     height: 26px;

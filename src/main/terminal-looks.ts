@@ -126,8 +126,9 @@ export function parseJsonc(text: string): unknown {
   })
   const clean = scan(noComments, (i, out) => {
     if (noComments[i] === ',') {
-      const next = noComments.slice(i + 1).match(/^\s*(.)/)?.[1]
-      if (next === '}' || next === ']') return i
+      let k = i + 1
+      while (k < noComments.length && /\s/.test(noComments[k])) k++
+      if (noComments[k] === '}' || noComments[k] === ']') return i
     }
     out.push(noComments[i])
     return i

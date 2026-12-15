@@ -40,10 +40,13 @@
     void probeKey
     if (!checkHosts || app.active !== 'home') return
     let last = 0
+    let cancelled = false
     const run = (): void => {
       if (document.hidden) return
       last = Date.now()
-      window.api.hosts.probe().then((r) => (reach = r), () => {})
+      window.api.hosts.probe().then((r) => {
+        if (!cancelled) reach = r
+      }, () => {})
     }
     const onVisible = (): void => {
       if (Date.now() - last >= REACH_EVERY_MS) run()
@@ -53,6 +56,7 @@
     window.addEventListener('online', run)
     document.addEventListener('visibilitychange', onVisible)
     return () => {
+      cancelled = true
       clearInterval(timer)
       window.removeEventListener('online', run)
       document.removeEventListener('visibilitychange', onVisible)
@@ -113,8 +117,7 @@
   }
 
   async function duplicate(h: Host): Promise<void> {
-    const copy = { ...h, id: '', label: `${h.label} copy`, lastUsedAt: undefined, createdAt: Date.now() }
-    await window.api.hosts.save(copy).catch((err) => app.fail(err))
+    await window.api.hosts.duplicate(h.id).catch((err) => app.fail(err))
   }
 
   function groupMenu(e: MouseEvent, hosts: Host[]): void {
@@ -204,7 +207,7 @@
         {#each group.hosts as h (h.id)}
           <li
             class="host"
-            ondblclick={() => app.openHost('ssh', h.id)}
+            ondblclick={(e) => !(e.target as HTMLElement).closest('button') && app.openHost('ssh', h.id)}
             oncontextmenu={(e) => menu(e, h)}
           >
             <span class="marker">{h.kind === 'rdp' ? '[#]' : '[>]'}</span>
@@ -216,7 +219,7 @@
             <span class="tags">
               {#if h.kind === 'rdp'}<span class="tag">rdp</span>{/if}
               {#each auth(h) as a (a)}<span class="tag">{a}</span>{/each}
-              {#each h.tags as t (t)}<span class="tag">#{t}</span>{/each}
+              {#each h.tags as t, i (`${i}:${t}`)}<span class="tag">#{t}</span>{/each}
             </span>
             <span class="used" title="last connected">{ago(h.lastUsedAt)}</span>
             <span class="actions">

@@ -88,6 +88,6 @@ export function mobaxtermSessions(text: string): Scan {
 }
 
 export async function scanMobaxterm(): Promise<Scan> {
-  if (!existsSync(mobaxtermIni())) return { hosts: [], skipped: [] }
+  if (process.platform !== 'win32' || !process.env.APPDATA || !existsSync(mobaxtermIni())) return { hosts: [], skipped: [] }
   return mobaxtermSessions(decodeText(await fsp.readFile(mobaxtermIni())))
 }

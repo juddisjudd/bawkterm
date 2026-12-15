@@ -73,12 +73,21 @@ export class AllAgents extends BaseAgent<ParsedKey> {
   sign(pubKey: ParsedKey, data: Buffer, cb: SignCallback): void
   sign(pubKey: ParsedKey, data: Buffer, options: SigningRequestOptions | SignCallback, cb?: SignCallback): void {
     const done = typeof options === 'function' ? options : (cb ?? (() => {}))
-    const agent = this.owners.get(pubKey.getPublicSSH().toString('base64'))
-    if (!agent) return done(new Error('No SSH agent holds this key'))
-    this.hooks.signing(pubKey)
-    agent.sign(pubKey, data, typeof options === 'function' ? {} : options, (err, signature) => {
-      this.hooks.signed()
-      done(err, signature)
+    const opts = typeof options === 'function' ? {} : options
+    const id = keyId(pubKey)
+    const run = (agent: BaseAgent): void => {
+      this.hooks.signing(pubKey)
+      agent.sign(pubKey, data, opts, (err, signature) => {
+        this.hooks.signed()
+        done(err, signature)
+      })
+    }
+    const agent = this.owners.get(id)
+    if (agent) return run(agent)
+    this.getIdentities(() => {
+      const refreshed = this.owners.get(id)
+      if (!refreshed) return done(new Error('No SSH agent holds this key'))
+      run(refreshed)
     })
   }
 }

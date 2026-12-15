@@ -54,13 +54,14 @@
   let sort = $state.raw<{ column: string; desc: boolean } | null>(null)
   let filter = $state('')
   let picked = $state(-1)
-  let editing = $state<{ key: DbKey | null; isNew: boolean; fields: Field[] } | null>(null)
+  let editing = $state<{ table: string; key: DbKey | null; isNew: boolean; fields: Field[] } | null>(null)
   let result = $state.raw<DbResult | null>(null)
   let running = $state(false)
   let gridEl = $state<HTMLDivElement>()
   let sqlView: EditorView | undefined
   let stopped = false
   let pageSeq = 0
+  let rowSeq = 0
   let filterTimer: ReturnType<typeof setTimeout> | undefined
 
   const readOnly = $derived(!!info?.readOnly)
@@ -102,6 +103,8 @@
   }
 
   async function load(): Promise<void> {
+    clearTimeout(filterTimer)
+    rowSeq++
     phase = 'loading'
     error = ''
     editing = null
@@ -150,6 +153,9 @@
   }
 
   function selectTable(name: string): void {
+    clearTimeout(filterTimer)
+    rowSeq++
+    editing = null
     mode = 'table'
     if (name !== table) {
       table = name
@@ -225,20 +231,24 @@
 
   async function openRow(i: number): Promise<void> {
     if (!data) return
+    const seq = ++rowSeq
+    const targetTable = table
     picked = i
     const { key, cells } = data.rows[i]
     const columns = data.columns
     try {
-      const full = key ? await api.db.row(tab.id, table, key) : cells
-      editing = { key, isNew: false, fields: columns.map((c, j) => field(c, full[j])) }
+      const full = key ? await api.db.row(tab.id, targetTable, key) : cells
+      if (seq !== rowSeq || targetTable !== table) return
+      editing = { table: targetTable, key, isNew: false, fields: columns.map((c, j) => field(c, full[j])) }
     } catch (err) {
-      app.fail(err)
+      if (seq === rowSeq) app.fail(err)
     }
   }
 
   function newRow(): void {
     if (!data || !canEdit) return
-    editing = { key: null, isNew: true, fields: data.columns.filter((c) => !c.generated).map((c) => field(c, undefined)) }
+    rowSeq++
+    editing = { table, key: null, isNew: true, fields: data.columns.filter((c) => !c.generated).map((c) => field(c, undefined)) }
   }
 
   const locked = (f: Field): boolean => !canEdit || f.column.generated || isBlob(f.original) || isPreview(f.original)
@@ -272,11 +282,12 @@
 
   async function apply(): Promise<void> {
     if (!editing || !canEdit) return
+    const targetTable = editing.table
     const changes: DbChange[] = editing.fields.filter(changed).map((f) => ({ column: f.column.name, value: valueOf(f) }))
     const key = $state.snapshot(editing.key) as DbKey | null
     try {
-      if (editing.isNew) dirty = await api.db.insert(tab.id, table, changes)
-      else if (key && changes.length) dirty = await api.db.update(tab.id, table, key, changes)
+      if (editing.isNew) dirty = await api.db.insert(tab.id, targetTable, changes)
+      else if (key && changes.length) dirty = await api.db.update(tab.id, targetTable, key, changes)
       editing = null
       await Promise.all([fetchPage(), refreshTables()])
     } catch (err) {
@@ -354,7 +365,7 @@
   }
 
   async function run(): Promise<void> {
-    if (!sqlView || running) return
+    if (!sqlView || running || saving || phase !== 'ready') return
     const { state } = sqlView
     const sel = state.selection.main
     const sql = sel.empty ? state.sliceDoc() : state.sliceDoc(sel.from, sel.to)
@@ -391,7 +402,7 @@
       const res = await withSession((id) => api.db.save(tab.id, id, force))
       conflict = res.conflict
       if (!res.conflict && info) {
-        dirty = false
+        dirty = res.dirty ?? false
         info = { ...info, size: res.size }
       }
     } catch (err) {
@@ -446,16 +457,27 @@
       })
     })
     sqlView = view
+    let destroyed = false
     void LanguageDescription.matchLanguageName(languages, 'SQLite')
       ?.load()
-      .then((support) => view.dispatch({ effects: language.reconfigure(support) }))
+      .then((support) => {
+        if (!destroyed) view.dispatch({ effects: language.reconfigure(support) })
+      })
     return () => {
+      destroyed = true
       view.destroy()
       sqlView = undefined
     }
   }
 
-  onMount(() => void load())
+  onMount(() => {
+    void load()
+    return () => {
+      clearTimeout(filterTimer)
+      rowSeq++
+      pageSeq++
+    }
+  })
 </script>
 
 <svelte:window {onkeydown} />
@@ -565,7 +587,9 @@
             {#if running}
               <button type="button" class="btn small" onclick={stop}><Square /> Stop</button>
             {:else}
-              <button type="button" class="btn small strong" title="Run ({MOD}+Enter)" onclick={run}><Play /> Run</button>
+              <button type="button" class="btn small strong" title="Run ({MOD}+Enter)" disabled={saving || phase !== 'ready'} onclick={run}
+                ><Play /> Run</button
+              >
             {/if}
             <span class="muted">
               {#if running}

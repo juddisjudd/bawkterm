@@ -15,7 +15,8 @@
   let error = $state('')
   let loading = $state(false)
   let query = $state('')
-  let busy = $state<string | null>(null)
+  let busy = $state<Record<string, boolean>>({})
+  let queuedStats: boolean | null = null
 
   const connected = $derived(tab.status === 'connected')
   const reconnect = new Reconnector(() => void connect())
@@ -46,8 +47,12 @@
     return [...seen].join(' ')
   }
 
-  async function refresh(withStats = true): Promise<void> {
-    if (!connected || loading) return
+  async function refresh(withStats = true, force = false): Promise<void> {
+    if (!connected) return
+    if (loading) {
+      if (force) queuedStats = (queuedStats ?? false) || withStats
+      return
+    }
     loading = true
     try {
       containers = await api.docker.list(tab.id)
@@ -59,6 +64,11 @@
       error = (err as Error).message
     } finally {
       loading = false
+      if (queuedStats !== null) {
+        const nextStats = queuedStats
+        queuedStats = null
+        void refresh(nextStats)
+      }
     }
   }
 
@@ -83,34 +93,39 @@
   }
 
   async function act(c: ContainerInfo, action: DockerAction): Promise<void> {
+    if (busy[c.id]) return
     if (action !== 'start') {
       const ok = await app.confirm(
         `${action === 'stop' ? 'Stop' : 'Restart'} container`,
         `${action === 'stop' ? 'Stop' : 'Restart'} "${c.name}" on ${tab.title}?`,
         action === 'stop' ? 'Stop' : 'Restart'
       )
-      if (!ok) return
+      if (!ok || busy[c.id]) return
     }
-    busy = c.id
+    busy = { ...busy, [c.id]: true }
     try {
       await api.docker.action(tab.id, c.id, action)
       app.toast(`${c.name}: ${action === 'stop' ? 'stopped' : action === 'start' ? 'started' : 'restarted'}`)
-      await refresh()
+      await refresh(true, true)
     } catch (err) {
       app.fail(err)
     } finally {
-      busy = null
+      const { [c.id]: _, ...rest } = busy
+      busy = rest
     }
   }
 
   function menu(e: MouseEvent, c: ContainerInfo): void {
     const up = c.state === 'running'
+    const activeAction = !!busy[c.id]
     app.openMenu(e, [
       { label: 'Open shell', action: () => open(c, 'shell'), disabled: !up },
       { label: 'Follow logs', action: () => open(c, 'logs') },
       'sep',
-      up ? { label: 'Restart', action: () => act(c, 'restart') } : { label: 'Start', action: () => act(c, 'start') },
-      { label: 'Stop', action: () => act(c, 'stop'), danger: true, disabled: !up },
+      up
+        ? { label: 'Restart', action: () => act(c, 'restart'), disabled: activeAction }
+        : { label: 'Start', action: () => act(c, 'start'), disabled: activeAction },
+      { label: 'Stop', action: () => act(c, 'stop'), danger: true, disabled: !up || activeAction },
       'sep',
       { label: 'Copy name', action: () => navigator.clipboard.writeText(c.name) },
       { label: 'Copy id', action: () => navigator.clipboard.writeText(c.id) }
@@ -184,7 +199,10 @@
             {#each group.items as c (c.id)}
               {@const s = stats[c.id]}
               {@const up = c.state === 'running'}
-              <li oncontextmenu={(e) => menu(e, c)} ondblclick={() => up && open(c, 'shell')}>
+              <li
+                oncontextmenu={(e) => menu(e, c)}
+                ondblclick={(e) => up && !(e.target as HTMLElement).closest('button') && open(c, 'shell')}
+              >
                 <span class={['dot', up ? 'connected' : c.state === 'restarting' ? 'connecting' : c.state === 'exited' ? 'error' : '']}></span>
                 <span class="cname" title={c.id}>{c.name}</span>
                 <span class="image" title={c.image}>{c.image}</span>
@@ -195,10 +213,10 @@
                   <button type="button" class="btn small" disabled={!up} onclick={() => open(c, 'shell')}>shell</button>
                   <button type="button" class="btn small" onclick={() => open(c, 'logs')}>logs</button>
                   {#if up}
-                    <button type="button" class="btn small ghost" disabled={busy === c.id} onclick={() => act(c, 'restart')}>restart</button>
-                    <button type="button" class="btn small ghost danger" disabled={busy === c.id} onclick={() => act(c, 'stop')}>stop</button>
+                    <button type="button" class="btn small ghost" disabled={!!busy[c.id]} onclick={() => act(c, 'restart')}>restart</button>
+                    <button type="button" class="btn small ghost danger" disabled={!!busy[c.id]} onclick={() => act(c, 'stop')}>stop</button>
                   {:else}
-                    <button type="button" class="btn small ghost" disabled={busy === c.id} onclick={() => act(c, 'start')}>start</button>
+                    <button type="button" class="btn small ghost" disabled={!!busy[c.id]} onclick={() => act(c, 'start')}>start</button>
                   {/if}
                 </span>
               </li>

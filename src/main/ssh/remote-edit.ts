@@ -1,8 +1,7 @@
-import { shell } from 'electron'
+import { app, shell } from 'electron'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promises as fsp, rmSync, unwatchFile, watchFile, type Stats as FsStats } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { extname, join, posix } from 'node:path'
 import type { SFTPWrapper, Stats } from 'ssh2'
 import type { EditInfo, EditState } from '@shared/types'
@@ -27,9 +26,10 @@ interface Edit {
   uploading: boolean
   again: boolean
   pending: boolean
+  stopped: boolean
 }
 
-export const EDIT_ROOT = join(tmpdir(), 'bawkterm-edit')
+export const editRoot = (): string => join(app.getPath('userData'), 'edit-temp')
 
 // types whose default action opens them as text; anything else could run, so it goes to Notepad or TextEdit
 const SAFE_DEFAULT = new Set(
@@ -39,13 +39,20 @@ const SAFE_DEFAULT = new Set(
 function launch(program: string, args: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     const script = /\.(cmd|bat)$/i.test(program)
+    if (script && [program, ...args].some((a) => /["\r\n]/.test(a))) {
+      reject(new Error('Editor command cannot contain quotes or line breaks for a batch script'))
+      return
+    }
     const bundle = process.platform === 'darwin' && /\.app\/?$/i.test(program)
+    const fileArg = script && args.length ? args[args.length - 1] : undefined
+    const scriptArgs = script && fileArg !== undefined ? [...args.slice(0, -1), '%BAWK_EDIT_FILE%'] : args
     const child = script
-      ? spawn(system32('cmd.exe'), ['/d', '/s', '/c', `"${[program, ...args].map((a) => `"${a}"`).join(' ')}"`], {
+      ? spawn(system32('cmd.exe'), ['/d', '/s', '/c', `"${[program, ...scriptArgs].map((a) => `"${a}"`).join(' ')}"`], {
           windowsVerbatimArguments: true,
           detached: true,
           stdio: 'ignore',
-          windowsHide: true
+          windowsHide: true,
+          env: fileArg !== undefined ? { ...process.env, BAWK_EDIT_FILE: fileArg } : process.env
         })
       : bundle
         ? spawn('/usr/bin/open', ['-a', program, ...args], { detached: true, stdio: 'ignore' })
@@ -83,11 +90,12 @@ async function openInEditor(path: string, command: string): Promise<void> {
 }
 
 export function sweepEditFiles(): void {
-  rmSync(EDIT_ROOT, { recursive: true, force: true })
+  rmSync(editRoot(), { recursive: true, force: true })
 }
 
 export class RemoteEditor {
   private edits = new Map<string, Edit>()
+  private opening = new Map<string, Promise<void>>()
 
   constructor(
     private sftpFor: (sessionId: string) => SFTPWrapper,
@@ -115,8 +123,21 @@ export class RemoteEditor {
   }
 
   async open(sessionId: string, remotePath: string): Promise<void> {
+    const key = this.key(sessionId, remotePath)
+    const inflight = this.opening.get(key)
+    if (inflight) return inflight
+    const task = this.openInner(key, sessionId, remotePath)
+    this.opening.set(key, task)
+    try {
+      await task
+    } finally {
+      if (this.opening.get(key) === task) this.opening.delete(key)
+    }
+  }
+
+  private async openInner(key: string, sessionId: string, remotePath: string): Promise<void> {
     const editor = this.vault.get().settings.editorCommand
-    const existing = this.edits.get(this.key(sessionId, remotePath))
+    const existing = this.edits.get(key)
     if (existing) {
       await openInEditor(existing.localPath, editor)
       return
@@ -129,12 +150,22 @@ export class RemoteEditor {
     if (st.size > MAX_BYTES) throw new Error(tooLarge)
 
     const data = await readBounded(sftp, remotePath, MAX_BYTES, tooLarge)
-    const dir = join(EDIT_ROOT, randomUUID())
-    await fsp.mkdir(dir, { recursive: true })
+    const root = editRoot()
+    await fsp.mkdir(root, { recursive: true, mode: 0o700 })
+    const dir = join(root, randomUUID())
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 })
     const localPath = join(dir, localName(posix.basename(remotePath).replace(/[^\w.-]/g, '_')))
-    await fsp.writeFile(localPath, data)
-    // mark as downloaded so Windows warns before running it, like a browser download
-    await fsp.writeFile(`${localPath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n').catch(() => {})
+    try {
+      await fsp.writeFile(localPath, data, { mode: 0o600 })
+      // mark as downloaded so Windows warns before running it, like a browser download
+      if (process.platform === 'win32') {
+        await fsp.writeFile(`${localPath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n').catch(() => {})
+      }
+      await openInEditor(localPath, editor)
+    } catch (err) {
+      await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
+      throw err
+    }
 
     const edit: Edit = {
       sessionId,
@@ -146,19 +177,20 @@ export class RemoteEditor {
       lastLocal: (await fsp.stat(localPath)).mtimeMs,
       uploading: false,
       again: false,
-      pending: false
+      pending: false,
+      stopped: false
     }
-    this.edits.set(this.key(sessionId, remotePath), edit)
+    this.edits.set(key, edit)
     watchFile(localPath, { interval: POLL_MS }, (curr: FsStats) => {
-      if (!curr.mtimeMs || curr.mtimeMs === edit.lastLocal) return
+      if (edit.stopped || !curr.mtimeMs || curr.mtimeMs === edit.lastLocal) return
       edit.lastLocal = curr.mtimeMs
       void this.upload(edit)
     })
     this.emit(edit, 'open')
-    await openInEditor(localPath, editor)
   }
 
   private async upload(edit: Edit): Promise<void> {
+    if (edit.stopped) return
     if (edit.uploading) {
       edit.again = true
       return
@@ -168,6 +200,7 @@ export class RemoteEditor {
     try {
       const sftp = this.sftpFor(edit.sessionId)
       const remote = await call<Stats>((cb) => sftp.stat(edit.remotePath, cb))
+      if (edit.stopped) return
       if (remote.mtime !== edit.mtime || remote.size !== edit.size) {
         const answer = await this.prompter.forSession(edit.sessionId)({
           kind: 'confirm',
@@ -177,24 +210,28 @@ export class RemoteEditor {
           confirmLabel: 'Replace',
           danger: true
         })
+        if (edit.stopped) return
         if (!answer) {
           this.emit(edit, 'error', 'Not uploaded: the server copy changed')
           return
         }
       }
       const data = await fsp.readFile(edit.localPath)
+      if (edit.stopped) return
       await call((cb) => sftp.writeFile(edit.remotePath, data, cb))
+      if (edit.stopped) return
       const after = await call<Stats>((cb) => sftp.stat(edit.remotePath, cb))
       edit.mtime = after.mtime
       edit.size = after.size
       edit.pending = false
-      this.emit(edit, 'uploaded')
+      if (!edit.stopped) this.emit(edit, 'uploaded')
     } catch (err) {
+      if (edit.stopped) return
       edit.pending = true
       this.emit(edit, 'error', `Not uploaded yet: ${(err as Error).message}`)
     } finally {
       edit.uploading = false
-      if (edit.again) {
+      if (edit.again && !edit.stopped) {
         edit.again = false
         void this.upload(edit)
       }
@@ -205,6 +242,7 @@ export class RemoteEditor {
     const key = this.key(sessionId, remotePath)
     const edit = this.edits.get(key)
     if (!edit) return
+    edit.stopped = true
     this.edits.delete(key)
     unwatchFile(edit.localPath)
     await fsp.rm(edit.dir, { recursive: true, force: true }).catch(() => {})
@@ -225,7 +263,10 @@ export class RemoteEditor {
   }
 
   disposeAll(): void {
-    for (const edit of this.edits.values()) unwatchFile(edit.localPath)
+    for (const edit of this.edits.values()) {
+      edit.stopped = true
+      unwatchFile(edit.localPath)
+    }
     this.edits.clear()
     sweepEditFiles()
   }

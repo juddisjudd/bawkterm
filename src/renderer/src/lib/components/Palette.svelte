@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { AdhocTarget, Host, LocalShell, Snippet } from '@shared/types'
-  import { app, type Section } from '$lib/state.svelte'
+  import { app, isTerminal, type Section } from '$lib/state.svelte'
   import { focusOnMount } from '$lib/focus'
   import { terminalFor } from '$lib/sessions'
   import { tint } from '$lib/folders'
@@ -17,6 +17,7 @@
 
   let query = $state('')
   let index = $state(0)
+  let listEl = $state<HTMLUListElement>()
 
   const goto = (section: Section) => () => {
     app.active = 'home'
@@ -47,7 +48,7 @@
     return { username: m[1] ?? '', address: m[2].replace(/^\[|\]$/g, ''), port }
   }
 
-  const terminalTab = $derived(app.tabs.find((t) => t.id === app.active && t.kind === 'ssh'))
+  const terminalTab = $derived(app.tabs.find((t) => t.id === app.active && isTerminal(t)))
   const snippetMode = $derived(app.paletteMode === 'snippets')
 
   const items = $derived.by((): Item[] => {
@@ -89,6 +90,16 @@
 
   const current = $derived(items[index])
 
+  $effect(() => {
+    if (!items.length) index = 0
+    else if (index >= items.length) index = items.length - 1
+    else if (index < 0) index = 0
+  })
+
+  function scrollActive(): void {
+    listEl?.children[index]?.scrollIntoView({ block: 'nearest' })
+  }
+
   function keyOf(item: Item): string {
     if (item.kind === 'host') return item.host.id
     if (item.kind === 'shell') return `shell:${item.shell.id}`
@@ -103,7 +114,7 @@
     if (item.kind === 'snippet') {
       const terminal = terminalTab && terminalFor(terminalTab.id)
       if (!terminal) {
-        app.toast('Open an SSH tab to run snippets', 'error')
+        app.toast('Open a terminal tab to run snippets', 'error')
         return
       }
       if (shift) terminal.paste(item.snippet.command)
@@ -132,18 +143,25 @@
   function onkeydown(e: KeyboardEvent): void {
     if (e.key === 'ArrowDown') {
       e.preventDefault()
+      if (!items.length) return
       index = Math.min(index + 1, items.length - 1)
+      scrollActive()
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
+      if (!items.length) return
       index = Math.max(index - 1, 0)
+      scrollActive()
     } else if (e.key === 'Enter') {
       e.preventDefault()
       run(items[index], e.shiftKey, mod(e))
     } else if (e.key === 'Escape') {
+      e.preventDefault()
       app.paletteOpen = false
     }
   }
 </script>
+
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (app.paletteOpen = false)} />
 
 <div class="backdrop" role="presentation" onmousedown={(e) => e.target === e.currentTarget && (app.paletteOpen = false)}>
   <div class="palette" role="dialog" aria-label="Open host">
@@ -162,7 +180,7 @@
         spellcheck="false"
       />
     </div>
-    <ul>
+    <ul bind:this={listEl}>
       {#each items as item, i (keyOf(item))}
         <li>
           <button

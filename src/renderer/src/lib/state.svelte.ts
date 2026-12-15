@@ -172,6 +172,7 @@ class AppState {
 
   private toastSeq = 0
   private restored = false
+  private settingsJson = JSON.stringify(DEFAULT_SETTINGS)
   private pendingLocal: LocalState | null = null
   private localTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -203,12 +204,21 @@ class AppState {
     }, 800)
   }
 
+  flushLocal(): Promise<void> {
+    clearTimeout(this.localTimer)
+    this.localTimer = undefined
+    const local = this.pendingLocal
+    this.pendingLocal = null
+    if (!local || !this.vault) return Promise.resolve()
+    return api.session.save(local).catch(() => {})
+  }
+
   lastPath(key: string): string | undefined {
     return (this.pendingLocal ?? this.vault?.local)?.lastPaths[key]
   }
 
   rememberPath(key: string, path: string): void {
-    if (path && this.vault?.local.lastPaths[key] !== path) this.updateLocal((l) => (l.lastPaths[key] = path))
+    if (path && this.lastPath(key) !== path) this.updateLocal((l) => (l.lastPaths[key] = path))
   }
 
   get filesWidth(): number {
@@ -289,6 +299,7 @@ class AppState {
   constructor() {
     window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => (this.systemDark = e.matches))
     window.addEventListener('beforeunload', (e) => {
+      void this.flushLocal()
       if (this.quitting || !this.tabs.some((t) => t.dirty)) return
       e.preventDefault()
       e.returnValue = false
@@ -326,8 +337,12 @@ class AppState {
   setVault(data: VaultData | null): void {
     this.vault = data
     if (data) {
-      setImportedThemes(data.settings.customThemes)
-      this.settings = data.settings
+      const nextSettingsJson = JSON.stringify(data.settings)
+      if (nextSettingsJson !== this.settingsJson) {
+        this.settingsJson = nextSettingsJson
+        setImportedThemes(data.settings.customThemes)
+        this.settings = data.settings
+      }
       this.everUnlocked = true
       if (!this.restored) {
         this.restored = true
@@ -375,6 +390,7 @@ class AppState {
   }
 
   async lock(): Promise<void> {
+    await this.flushLocal()
     await api.vault.lock()
   }
 
@@ -567,6 +583,7 @@ class AppState {
       if (tab.edit?.sqlite) void api.db.close(id)
     } else void api.docker.close(id)
     this.transfers = this.transfers.filter((t) => t.sessionId !== id && t.sessionId !== filesSession(id))
+    this.edits = this.edits.filter((e) => e.sessionId !== id && e.sessionId !== filesSession(id))
     const split = this.splitOf(id)
     const next = split && sibling(split.root, id)
     if (split) this.dropPane(split, id)

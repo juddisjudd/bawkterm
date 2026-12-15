@@ -54,7 +54,15 @@ import {
 } from './validate'
 
 const CLIPBOARD_CLEAR_MS = 60_000
-const RUNNABLE = /\.(exe|com|bat|cmd|msi|msp|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|scr|pif|lnk|url|reg|cpl|jar|py|pyw|appref-ms|application|msc|scf|chm|inf|settingcontent-ms|desktop|appimage|sh|bash|run|bin|elf|deb|rpm|flatpakref)$/i
+const RUNNABLE =
+  /\.(exe|com|bat|cmd|msi|msp|msix|appx|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|scr|pif|lnk|url|reg|cpl|jar|py|pyw|appref-ms|application|msc|scf|chm|inf|settingcontent-ms|desktop|appimage|sh|bash|zsh|run|bin|elf|deb|rpm|flatpakref|app|command|tool|pkg|workflow|scpt|applescript)$/i
+
+async function isRunnable(file: string): Promise<boolean> {
+  if (RUNNABLE.test(file.replace(/[.\s\\/]+$/, ''))) return true
+  if (process.platform === 'win32') return false
+  const st = await fsp.lstat(file).catch(() => null)
+  return !!st?.isFile() && (st.mode & 0o111) !== 0
+}
 
 function touch<T extends { updatedAt: number }>(items: T[], match: (item: T) => boolean, change: (item: T) => void): void {
   const now = Date.now()
@@ -217,6 +225,24 @@ export function registerIpc(win: BrowserWindow, vault: Vault, origins: string[])
       return redactHost(saved)
     })
   })
+  handle('hosts:duplicate', (hostId) => {
+    const key = id(hostId)
+    return vault.mutate((d) => {
+      const source = d.hosts.find((h) => h.id === key)
+      if (!source) throw new Error('Host not found')
+      const now = Date.now()
+      const copy: Host = {
+        ...structuredClone(source),
+        id: vault.newId(),
+        label: `${source.label || source.address} copy`,
+        lastUsedAt: undefined,
+        createdAt: now,
+        updatedAt: now
+      }
+      d.hosts.push(copy)
+      return redactHost(copy)
+    })
+  })
   handle('hosts:remove', (hostId) => {
     const key = id(hostId)
     return vault.mutate((d) => {
@@ -236,8 +262,8 @@ export function registerIpc(win: BrowserWindow, vault: Vault, origins: string[])
       d.keys.push(key)
       return redactKey(key)
     })
-  handle('keys:import', (req) => addKey(describeKey(cleanKeyImport(req))))
-  handle('keys:generate', (req) => addKey(describeKey(generateKey(cleanKeyGen(req)))))
+  handle('keys:import', async (req) => addKey(await describeKey(cleanKeyImport(req))))
+  handle('keys:generate', async (req) => addKey(await describeKey(await generateKey(cleanKeyGen(req)))))
   handle('keys:rename', (keyId, label) => {
     const key = id(keyId)
     const name = line(label, 'label', 256)
@@ -515,7 +541,7 @@ export function registerIpc(win: BrowserWindow, vault: Vault, origins: string[])
   // the main process asks, so even a compromised window cannot run a program without the user seeing it
   handle('shell:open', async (p) => {
     const file = path(p)
-    if (RUNNABLE.test(file)) {
+    if (await isRunnable(file)) {
       const { response } = await dialog.showMessageBox(win, {
         type: 'warning',
         title: 'Run this file?',

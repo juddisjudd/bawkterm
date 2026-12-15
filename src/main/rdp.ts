@@ -61,6 +61,7 @@ export function writeCredential(target: string, user: string, password: string):
         else reject(new Error(`Could not hand the password to Remote Desktop (${out || 'no answer'})`))
       }
     )
+    child.stdin?.on('error', () => {})
     child.stdin?.end(Buffer.from(password, 'utf8').toString('base64') + '\n')
   })
 }
@@ -71,6 +72,10 @@ export function deleteCredential(target: string): void {
   } catch {
     // already gone
   }
+}
+
+function deleteCredentialAsync(target: string): void {
+  execFile(system32('cmdkey.exe'), [`/delete:${target}`], { windowsHide: true }, () => {})
 }
 
 const field = (value: string): string => value.replace(/[\x00-\x1f\x7f]/g, '')
@@ -99,16 +104,27 @@ function loopbackAddress(): string {
 
 export async function tunnel(conn: Connection, host: string, port: number, bind = '127.0.0.1'): Promise<Server> {
   const server = createServer((socket) => {
-    conn.client.forwardOut('127.0.0.1', 0, host, port, (err, stream) => {
-      if (err) {
-        socket.destroy()
-        return
-      }
-      socket.pipe(stream).pipe(socket)
-      socket.on('error', () => stream.destroy())
-      stream.on('error', () => socket.destroy())
-    })
+    socket.on('error', () => {})
+    try {
+      conn.client.forwardOut('127.0.0.1', 0, host, port, (err, stream) => {
+        if (err || socket.destroyed) {
+          socket.destroy()
+          stream?.destroy()
+          return
+        }
+        socket.pipe(stream).pipe(socket)
+        socket.on('error', () => stream.destroy())
+        stream.on('error', () => socket.destroy())
+      })
+    } catch {
+      socket.destroy()
+    }
   })
+  const close = (): void => {
+    server.close()
+  }
+  conn.client.once('close', close)
+  server.once('close', () => conn.client.off('close', close))
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, bind, resolve)
@@ -149,6 +165,7 @@ function startFreeRdp(bin: string, address: string, username: string, password: 
   ]
   if (args.some((a) => /[\r\n]/.test(a))) throw new Error('Remote Desktop settings cannot contain line breaks')
   const child = spawn(bin, ['/args-from:stdin'], { stdio: ['pipe', 'ignore', 'ignore'] })
+  child.stdin?.on('error', () => {})
   child.stdin?.end(args.join('\n') + '\n')
   return child
 }
@@ -201,6 +218,7 @@ export function sweepRdpCredentials(): void {
 
 export class RdpLauncher {
   private pending = new Set<string>()
+  private timers = new Map<string, NodeJS.Timeout>()
 
   constructor(
     private vault: Vault,
@@ -214,6 +232,8 @@ export class RdpLauncher {
   }
 
   dispose(): void {
+    for (const timer of this.timers.values()) clearTimeout(timer)
+    this.timers.clear()
     for (const target of this.pending) deleteCredential(target)
     this.pending.clear()
     rmSync(pendingFile(), { force: true })
@@ -268,11 +288,12 @@ export class RdpLauncher {
           ask,
           signal: new AbortController().signal
         })
-        target = loopbackAddress()
+        target = windows ? loopbackAddress() : '127.0.0.1'
         server = await tunnel(conn, host.address, port, target)
         port = (server.address() as AddressInfo).port
       }
-      const address = port === 3389 ? target : `${target}:${port}`
+      const hostAddress = target.includes(':') ? `[${target}]` : target
+      const address = port === 3389 ? target : `${hostAddress}:${port}`
 
       if (!windows) {
         const child = startFreeRdp(freeRdp, address, username, password, host.fullscreen, host.label)
@@ -284,6 +305,8 @@ export class RdpLauncher {
 
       if (username && password) {
         credential = `TERMSRV/${target}`
+        clearTimeout(this.timers.get(credential))
+        this.timers.delete(credential)
         await this.track(credential, true)
         await writeCredential(credential, username, password)
       }
@@ -307,13 +330,15 @@ export class RdpLauncher {
     }
 
     const launched = { credential, file }
-    setTimeout(() => {
+    const cleanupTimer = setTimeout(() => {
       if (launched.file) void fsp.rm(launched.file, { force: true })
-      if (launched.credential) {
-        deleteCredential(launched.credential)
+      if (launched.credential && this.timers.get(launched.credential) === cleanupTimer) {
+        this.timers.delete(launched.credential)
+        deleteCredentialAsync(launched.credential)
         void this.track(launched.credential, false)
       }
     }, CLEANUP_MS)
+    if (launched.credential) this.timers.set(launched.credential, cleanupTimer)
 
     await this.touch(host.hostId)
   }

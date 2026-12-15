@@ -61,13 +61,17 @@
         password: host.password || (savedPassword ? SECRET_KEPT : ''),
         label: host.label.trim() || host.address.trim(),
         address: host.address.trim(),
-        port: Number(host.port) || 22,
+        port: Number(host.port) || (host.kind === 'rdp' ? 3389 : 22),
         group: host.group.trim(),
         username: host.username.trim(),
-        tags: tags
-          .split(',')
-          .map((t) => t.trim())
-          .filter(Boolean)
+        tags: [
+          ...new Set(
+            tags
+              .split(',')
+              .map((t) => t.trim())
+              .filter(Boolean)
+          )
+        ]
       })
       onclose()
       if (connect) app.openHost('ssh', saved.id)

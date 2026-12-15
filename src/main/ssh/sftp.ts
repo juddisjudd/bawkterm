@@ -174,6 +174,7 @@ export class SftpSessions {
     session.release = () => conn.client.off('close', lost)
     sftp.on('close', () => this.finish(session, 'SFTP channel closed'))
     const home = await call<string>((cb) => sftp.realpath('.', cb)).catch(() => '/')
+    if (session.closed) throw new CancelledError()
     this.status(sessionId, 'connected')
     this.editor.resume(sessionId)
     return { home, title: conn.label }
@@ -185,8 +186,10 @@ export class SftpSessions {
     const dropped = !session.userClosed
     // edits survive a drop and upload again once the tab reconnects
     if (!dropped) this.editor.stopSession(session.id)
-    this.sessions.delete(session.id)
-    for (const job of session.queue) this.cancel(job.info.id)
+    if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
+    for (const job of [...this.jobs.values()]) {
+      if (job.info.sessionId === session.id) this.cancel(job.info.id)
+    }
     session.release?.()
     if (session.borrowed) session.sftp?.end()
     else if (session.conn) closeConnection(session.conn)
@@ -195,7 +198,10 @@ export class SftpSessions {
 
   close(sessionId: string): void {
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    if (!session) {
+      this.editor.stopSession(sessionId)
+      return
+    }
     session.userClosed = true
     this.prompter.cancelSession(sessionId)
     session.abort.abort()
@@ -209,32 +215,37 @@ export class SftpSessions {
 
   async list(sessionId: string, dir: string): Promise<FileEntry[]> {
     const sftp = this.get(sessionId)
-    const items = await call<{ filename: string; attrs: Stats }[]>((cb) => sftp.readdir(dir, cb))
-    return Promise.all(
-      items
-        .filter((i) => i.filename !== '.' && i.filename !== '..')
-        .map(async ({ filename, attrs }) => {
-          const path = posix.join(dir, filename)
-          const link = isLink(attrs.mode)
-          let linkDir = false
-          if (link) {
-            linkDir = await call<Stats>((cb) => sftp.stat(path, cb)).then(
-              (s) => isDir(s.mode),
-              () => false
-            )
-          }
-          const entry: FileEntry = {
-            name: filename,
-            path,
-            kind: link ? 'link' : isDir(attrs.mode) ? 'dir' : 'file',
-            linkDir,
-            size: attrs.size,
-            mtime: attrs.mtime * 1000,
-            mode: attrs.mode
-          }
-          return entry
-        })
+    const items = (await call<{ filename: string; attrs: Stats }[]>((cb) => sftp.readdir(dir, cb))).filter(
+      (i) => i.filename !== '.' && i.filename !== '..'
     )
+    const entries = new Array<FileEntry>(items.length)
+    let next = 0
+    const worker = async (): Promise<void> => {
+      while (next < items.length) {
+        const index = next++
+        const { filename, attrs } = items[index]
+        const path = posix.join(dir, filename)
+        const link = isLink(attrs.mode)
+        let linkDir = false
+        if (link) {
+          linkDir = await call<Stats>((cb) => sftp.stat(path, cb)).then(
+            (s) => isDir(s.mode),
+            () => false
+          )
+        }
+        entries[index] = {
+          name: filename,
+          path,
+          kind: link ? 'link' : isDir(attrs.mode) ? 'dir' : 'file',
+          linkDir,
+          size: attrs.size,
+          mtime: attrs.mtime * 1000,
+          mode: attrs.mode
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(PARALLEL, items.length) }, worker))
+    return entries
   }
 
   async realpath(sessionId: string, path: string): Promise<string> {
@@ -334,14 +345,18 @@ export class SftpSessions {
       await each(
         level,
         async (dir) => {
-          const items = await call<{ filename: string; attrs: Stats }[]>((cb) => sftp.readdir(dir, cb))
-          await Promise.all(
-            items.map(async ({ filename, attrs }) => {
-              if (filename === '.' || filename === '..') return
+          const items = (await call<{ filename: string; attrs: Stats }[]>((cb) => sftp.readdir(dir, cb))).filter(
+            (i) => i.filename !== '.' && i.filename !== '..'
+          )
+          await each(
+            items,
+            async ({ filename, attrs }) => {
               const p = posix.join(dir, filename)
               // some servers describe a linked folder as a folder; lstat keeps the delete inside the tree
               add(p, isDir(attrs.mode) && isDir((await lstat(p)).mode), below)
-            })
+            },
+            job,
+            PARALLEL
           )
         },
         job
@@ -417,6 +432,8 @@ export class SftpSessions {
     if (job.info.state === 'queued') {
       job.info.state = 'cancelled'
       this.emit(job, true)
+      this.jobs.delete(transferId)
+      this.lastEmit.delete(transferId)
     }
   }
 
@@ -514,18 +531,33 @@ export class SftpSessions {
     this.emit(job)
   }
 
-  private async planLocal(src: string, dest: string): Promise<Planned> {
+  private async planLocal(src: string, dest: string, job: Job): Promise<Planned> {
     const plan: Planned = { dirs: [], files: [] }
-    const walk = async (s: string, d: string): Promise<void> => {
-      const st = await fsp.stat(s)
-      if (!st.isDirectory()) {
-        plan.files.push({ src: s, dest: d, size: st.size })
+    const walk = async (s: string, d: string, depth: number): Promise<void> => {
+      if (job.cancelled) throw new CancelledError()
+      if (depth > MAX_DEPTH) return
+      let st
+      try {
+        st = depth === 0 ? await fsp.stat(s) : await fsp.lstat(s)
+      } catch {
+        if (depth === 0) throw new Error(`Cannot read ${s}`)
         return
       }
-      plan.dirs.push(d)
-      for (const name of await fsp.readdir(s)) await walk(join(s, name), posix.join(d, name))
+      if (st.isSymbolicLink()) {
+        const target = await fsp.stat(s).catch(() => null)
+        if (target?.isFile()) plan.files.push({ src: s, dest: d, size: target.size })
+        return
+      }
+      if (st.isDirectory()) {
+        plan.dirs.push(d)
+        for (const name of await fsp.readdir(s)) {
+          await walk(join(s, name), posix.join(d, name), depth + 1)
+        }
+        return
+      }
+      if (st.isFile()) plan.files.push({ src: s, dest: d, size: st.size })
     }
-    await walk(src, dest)
+    await walk(src, dest, 0)
     return plan
   }
 
@@ -551,10 +583,12 @@ export class SftpSessions {
         level,
         async ({ s, d }) => {
           plan.dirs.push(d)
-          const items = await call<{ filename: string; attrs: Stats }[]>((cb) => sftp.readdir(s, cb))
-          await Promise.all(
-            items.map(async ({ filename, attrs }) => {
-              if (filename === '.' || filename === '..') return
+          const items = (await call<{ filename: string; attrs: Stats }[]>((cb) => sftp.readdir(s, cb))).filter(
+            (i) => i.filename !== '.' && i.filename !== '..'
+          )
+          await each(
+            items,
+            async ({ filename, attrs }) => {
               const from = posix.join(s, filename)
               const to = join(d, localName(filename))
               if (!isInside(dest, to)) throw new Error(`Refusing to write outside ${dest}`)
@@ -565,7 +599,9 @@ export class SftpSessions {
               }
               if (isDir(st.mode)) below.push({ s: from, d: to })
               else if ((st.mode & S_IFMT) === S_IFREG) addFile(from, to, st.size)
-            })
+            },
+            job,
+            PARALLEL
           )
         },
         job
@@ -585,7 +621,7 @@ export class SftpSessions {
     )
     job.info.scanning = true
     this.emit(job, true)
-    const plan = await this.planLocal(job.info.source, job.info.dest)
+    const plan = await this.planLocal(job.info.source, job.info.dest, job)
     job.info.total = plan.files.reduce((n, f) => n + f.size, 0)
     job.info.files = plan.files.length
     this.scanned(job)
@@ -668,8 +704,10 @@ export class SftpSessions {
 
   private async downloadFile(sftp: SFTPWrapper, src: string, dest: string, job: Job): Promise<void> {
     const handle = await call<Buffer>((cb) => sftp.open(src, 'r', cb))
-    const local = await fsp.open(dest, 'w')
+    let local: fsp.FileHandle | undefined
     try {
+      local = await fsp.open(dest, 'w')
+      const out = local
       const { size } = await call<Stats>((cb) => sftp.fstat(handle, cb))
       await pump(
         size,
@@ -681,19 +719,25 @@ export class SftpSessions {
             if (!n) throw new Error(`${src} changed while downloading`)
             got += n
           }
-          await local.write(buf, 0, len, pos)
+          let written = 0
+          while (written < len) {
+            const { bytesWritten } = await out.write(buf, written, len - written, pos + written)
+            if (!bytesWritten) throw new Error(`Could not write to ${dest}`)
+            written += bytesWritten
+          }
           this.progress(job, len)
         },
         job
       )
     } catch (err) {
       if (err instanceof CancelledError) {
-        await local.close().catch(() => {})
+        await local?.close().catch(() => {})
+        local = undefined
         await fsp.rm(dest, { force: true })
       }
       throw err
     } finally {
-      await local.close().catch(() => {})
+      await local?.close().catch(() => {})
       await call((cb) => sftp.close(handle, cb)).catch(() => {})
     }
   }

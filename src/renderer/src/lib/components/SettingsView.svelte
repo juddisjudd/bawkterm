@@ -68,12 +68,16 @@
   }
 
   async function set<K extends keyof Settings>(key: K, value: Settings[K]): Promise<void> {
-    await window.api.settings.save({ ...app.settings, [key]: value }).catch((err) => app.fail(err))
+    await window.api.settings.save({ [key]: value }).catch((err) => app.fail(err))
   }
 
   function num(e: Event, min: number, max: number): number | null {
-    const n = Number((e.currentTarget as HTMLInputElement).value)
-    return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : null
+    const input = e.currentTarget as HTMLInputElement
+    const n = Number(input.value)
+    if (!Number.isFinite(n)) return null
+    const clamped = Math.min(max, Math.max(min, n))
+    input.value = String(clamped)
+    return clamped
   }
 
   const themeList = $derived([...TERMINAL_THEMES, ...s.customThemes])
@@ -100,42 +104,42 @@
   const sentence = (words: string[]): string => (words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0])
 
   async function importLook(look: TerminalLook): Promise<void> {
-    const next: Settings = { ...app.settings }
+    const patch: Partial<Settings> = {}
     const got: string[] = []
     const known = look.scheme ? builtinThemeNamed(look.scheme) : undefined
     if (look.palette) {
       const theme = themeFromPalette(look.terminal, look.name, look.palette)
-      next.customThemes = [...next.customThemes.filter((t) => t.id !== theme.id), theme].slice(-50)
-      next.terminalTheme = theme.id
+      patch.customThemes = [...app.settings.customThemes.filter((t) => t.id !== theme.id), theme].slice(-50)
+      patch.terminalTheme = theme.id
       got.push('colors')
     } else if (known) {
-      next.terminalTheme = known.id
+      patch.terminalTheme = known.id
       got.push(`the ${known.label} theme`)
     }
     if (look.fonts) {
-      next.terminalFontFamily = [...look.fonts.map((f) => `"${f.replace(/"/g, '')}"`), '"IBM Plex Mono"', 'monospace'].join(', ')
+      patch.terminalFontFamily = [...look.fonts.map((f) => `"${f.replace(/"/g, '')}"`), '"IBM Plex Mono"', 'monospace'].join(', ')
       got.push('font')
     }
-    if (look.fontSize) next.terminalFontSize = Math.min(32, Math.max(8, look.fontSize))
+    if (look.fontSize) patch.terminalFontSize = Math.min(32, Math.max(8, look.fontSize))
     if (look.cursorStyle) {
-      next.cursorStyle = look.cursorStyle
+      patch.cursorStyle = look.cursorStyle
       got.push('cursor')
     }
-    if (look.cursorBlink !== undefined) next.cursorBlink = look.cursorBlink
+    if (look.cursorBlink !== undefined) patch.cursorBlink = look.cursorBlink
     if (!got.length) {
       app.toast(`${look.terminal} has no colors, font or cursor set`, 'error')
       return
     }
-    await window.api.settings.save(next).then(
+    await window.api.settings.save(patch).then(
       () => app.toast(`Imported ${sentence(got)} from ${look.terminal}`),
       (err) => app.fail(err)
     )
   }
 
   async function removeImported(id: string): Promise<void> {
-    const next = { ...app.settings, customThemes: app.settings.customThemes.filter((t) => t.id !== id) }
-    if (next.terminalTheme === id) next.terminalTheme = 'auto'
-    await window.api.settings.save(next).catch((err) => app.fail(err))
+    const patch: Partial<Settings> = { customThemes: app.settings.customThemes.filter((t) => t.id !== id) }
+    if (app.settings.terminalTheme === id) patch.terminalTheme = 'auto'
+    await window.api.settings.save(patch).catch((err) => app.fail(err))
   }
 
   let editors = $state<EditorChoice[]>([])

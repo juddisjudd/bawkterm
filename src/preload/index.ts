@@ -41,6 +41,7 @@ const api: BawkApi = {
   },
   hosts: {
     save: (host) => invoke('hosts:save', host),
+    duplicate: (id) => invoke('hosts:duplicate', id),
     remove: (id) => invoke('hosts:remove', id),
     probe: () => invoke('hosts:probe')
   },

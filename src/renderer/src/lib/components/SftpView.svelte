@@ -14,6 +14,7 @@
 
   const api = window.api
   let local = $state('')
+  let localReady = $state(false)
   let remote = $state('')
   // svelte-ignore state_referenced_locally
   let remoteTitle = $state(tab.title)
@@ -124,15 +125,29 @@
   }
 
   onMount(() => {
-    void api.local.home().then((home) => (local = local || app.vault?.local.lastPaths['local'] || home))
+    void api.local
+      .home()
+      .then((home) => {
+        local = local || app.lastPath('local') || home
+      })
+      .finally(() => {
+        localReady = true
+      })
     void connect()
     let timer: ReturnType<typeof setTimeout> | undefined
+    let dirtyLocal = false
+    let dirtyRemote = false
     const stop = api.sftp.onTransfer((info) => {
       if (info.sessionId !== tab.id || (info.state !== 'done' && info.state !== 'cancelled')) return
+      if (info.direction === 'upload') dirtyRemote = true
+      else if (info.direction === 'download') dirtyLocal = true
+      else return
       clearTimeout(timer)
       timer = setTimeout(() => {
-        if (info.direction === 'upload') remotePane?.refresh()
-        else if (info.direction === 'download') localPane?.refresh()
+        if (dirtyRemote) remotePane?.refresh()
+        if (dirtyLocal) localPane?.refresh()
+        dirtyLocal = false
+        dirtyRemote = false
       }, 150)
     })
     return () => {
@@ -193,6 +208,7 @@
       ops={localPath}
       bind:path={local}
       showHidden={app.settings.sftpShowHidden}
+      disabled={!localReady}
       sendLabel="Upload"
       list={(p) => api.local.list(p)}
       onsend={(entries: FileEntry[]) => upload(entries.map((e) => e.path))}

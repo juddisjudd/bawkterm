@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { join, posix } from 'node:path'
 import type { SFTPWrapper, Stats } from 'ssh2'
 import type { DbChange, DbInfo, DbKey, DbPage, DbPageRequest, DbResult, DbCell, SaveResult } from '@shared/types'
-import { EDIT_ROOT } from '../ssh/remote-edit'
+import { editRoot } from '../ssh/remote-edit'
 import { call, readHead, readWhole, writeWhole } from '../ssh/sftp-util'
 import workerPath from './worker?modulePath'
 import type { DbOps } from './worker'
@@ -13,6 +13,7 @@ const MAGIC = Buffer.from('SQLite format 3\0')
 const HEADER = 100
 const TOO_LARGE = 'This database is larger than 256 MB. Download it and open it in a desktop SQLite tool.'
 const PERMISSION_DENIED = 3
+const FAILURE = 4
 const OP_UNSUPPORTED = 8
 
 // SQLite raises this header field each time a write commits
@@ -57,12 +58,17 @@ async function replace(sftp: SFTPWrapper, path: string, data: Uint8Array): Promi
   const mode = link.mode & 0o7777
   try {
     await writeWhole(sftp, temp, data, mode)
-    await call((cb) => sftp.chmod(temp, mode, cb))
-    await call((cb) => sftp.chown(temp, link.uid, link.gid, cb))
+    await call((cb) => sftp.chmod(temp, mode, cb)).catch((err) => {
+      if (!refused(err) && (err as { code?: unknown }).code !== FAILURE) throw err
+    })
+    const created = await call<Stats>((cb) => sftp.lstat(temp, cb)).catch(() => null)
+    if (!created || created.uid !== link.uid || created.gid !== link.gid) {
+      await call((cb) => sftp.chown(temp, link.uid, link.gid, cb))
+    }
     await call((cb) => sftp.ext_openssh_rename(temp, path, cb))
   } catch (err) {
     await call((cb) => sftp.unlink(temp, cb)).catch(() => {})
-    if (!refused(err)) throw err
+    if (!refused(err) && (err as { code?: unknown }).code !== FAILURE) throw err
     await writeWhole(sftp, path, data)
   }
 }
@@ -137,7 +143,7 @@ export class RemoteDatabases {
         throw new Error('This file is not a SQLite 3 database. It may be encrypted or in another format.')
       }
       const companion = wal ? { suffix: '-wal', data: wal } : journal ? { suffix: '-journal', data: journal } : null
-      const tables = await db.call('load', [file, companion, join(EDIT_ROOT, randomUUID()), !!reason])
+      const tables = await db.call('load', [file, companion, join(editRoot(), randomUUID()), !!reason])
       db.remote = { path, mtime: st.mtime, size: st.size, counter: changeCounter(file) }
       db.readOnly = reason && `Read-only. ${reason} Editing it now could corrupt it. Close the program that uses it, then reload.`
       return { tables, size: st.size, readOnly: db.readOnly }
@@ -199,8 +205,8 @@ export class RemoteDatabases {
     await replace(sftp, path, bytes)
     const after = await call<Stats>((cb) => sftp.stat(path, cb))
     db.remote = { path, mtime: after.mtime, size: after.size, counter: changeCounter(bytes) }
-    await db.call('markSaved', [version])
-    return { conflict: false, mtime: after.mtime, size: after.size }
+    const clean = await db.call('markSaved', [version])
+    return { conflict: false, mtime: after.mtime, size: after.size, dirty: !clean }
   }
 
   close(dbId: string): void {

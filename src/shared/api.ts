@@ -73,6 +73,7 @@ export interface BawkApi {
   }
   hosts: {
     save(host: Host): Promise<Host>
+    duplicate(id: string): Promise<Host>
     remove(id: string): Promise<void>
     // whether each saved host's port answers; hosts behind a jump host are left out
     probe(): Promise<Record<string, HostReach>>
@@ -115,7 +116,7 @@ export interface BawkApi {
     remove(host: string, keyType: string): Promise<void>
   }
   settings: {
-    save(settings: Settings): Promise<void>
+    save(settings: Partial<Settings>): Promise<void>
   }
   transfer: {
     sources(): Promise<ImportSource[]>

@@ -7,7 +7,7 @@ export interface TextFile {
   size: number
 }
 
-export type SaveResult = { conflict: true } | { conflict: false; mtime: number; size: number }
+export type SaveResult = { conflict: true } | { conflict: false; mtime: number; size: number; dirty?: boolean }
 
 // integers arrive as bigint so large ids keep every digit; blobs and long text only as a preview
 export type DbCell = null | bigint | number | string | { blob: number } | { text: string; length: number }

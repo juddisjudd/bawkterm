@@ -27,20 +27,24 @@
   let width = $state(app.filesWidth)
   let home = $state('')
   let pane = $state<ReturnType<typeof FilePane>>()
+  let attachSeq = 0
 
   const terminalUp = $derived(tab.status === 'connected')
   const connected = $derived(terminalUp && status === 'connected')
 
   async function attach(): Promise<void> {
+    const seq = ++attachSeq
     status = 'connecting'
     message = ''
     try {
       const res = await api.sftp.attach(sid, tab.id)
+      if (seq !== attachSeq) return
       home = res.home
       title = res.title
       remote = (follow && tab.cwd ? resolveCwd(tab.cwd, home) : remote) || home
       status = 'connected'
     } catch (err) {
+      if (seq !== attachSeq) return
       status = 'error'
       message = (err as Error).message
     }
@@ -59,6 +63,7 @@
       timer = setTimeout(() => pane?.refresh(), 150)
     })
     return () => {
+      attachSeq++
       stopStatus()
       stopTransfer()
       clearTimeout(timer)
@@ -70,8 +75,10 @@
   $effect(() => {
     const up = terminalUp
     untrack(() => {
-      if (!up) status = 'idle'
-      else if (status === 'idle' || status === 'closed') void attach()
+      if (!up) {
+        attachSeq++
+        status = 'idle'
+      } else if (status === 'idle' || status === 'closed') void attach()
     })
   })
 
@@ -91,28 +98,36 @@
     app.toast(`Downloading to ${dir}`)
   }
 
+  function clampWidth(next: number, grip?: HTMLElement): number {
+    const parent = grip?.parentElement?.parentElement?.clientWidth
+    const max = parent ? Math.max(FILES_MIN_WIDTH, Math.min(4000, Math.floor(parent * 0.5))) : 4000
+    return Math.min(max, Math.max(FILES_MIN_WIDTH, next))
+  }
+
   function resize(e: PointerEvent): void {
+    if (e.button !== 0) return
+    e.preventDefault()
     const grip = e.currentTarget as HTMLElement
     const start = e.clientX
     const from = width
     grip.setPointerCapture(e.pointerId)
     const move = (m: PointerEvent): void => {
-      width = Math.max(FILES_MIN_WIDTH, from + start - m.clientX)
+      width = clampWidth(from + start - m.clientX, grip)
     }
-    const up = (): void => {
+    const done = (): void => {
       grip.removeEventListener('pointermove', move)
-      grip.removeEventListener('pointerup', up)
+      grip.removeEventListener('lostpointercapture', done)
       app.filesWidth = width
     }
     grip.addEventListener('pointermove', move)
-    grip.addEventListener('pointerup', up)
+    grip.addEventListener('lostpointercapture', done)
   }
 
   function nudge(e: KeyboardEvent): void {
     const step = { ArrowLeft: 16, ArrowRight: -16 }[e.key]
     if (!step) return
     e.preventDefault()
-    width = Math.max(FILES_MIN_WIDTH, width + step)
+    width = clampWidth(width + step, e.currentTarget as HTMLElement)
     app.filesWidth = width
   }
 </script>

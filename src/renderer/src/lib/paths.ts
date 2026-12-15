@@ -23,8 +23,9 @@ export const localPath: PathOps = {
   parent: (path) => {
     if (!path) return null
     if (isWindows) {
-      if (/^[a-zA-Z]:\\?$/.test(path)) return ''
-      const trimmed = path.replace(/\\+$/, '')
+      const normalized = path.replace(/\//g, '\\')
+      if (/^[a-zA-Z]:\\?$/.test(normalized) || /^\\\\[^\\]+\\[^\\]+\\?$/.test(normalized)) return ''
+      const trimmed = normalized.replace(/\\+$/, '')
       const i = trimmed.lastIndexOf('\\')
       if (i < 0) return ''
       const up = trimmed.slice(0, i)

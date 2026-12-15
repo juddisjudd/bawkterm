@@ -9,8 +9,7 @@
   import IdentityEditor from './IdentityEditor.svelte'
 
   const vault = $derived(app.vault!)
-  let drawer = $state<'import' | 'generate' | null>(null)
-  let editingIdentity = $state<string | null>(null)
+  let drawer = $state<{ kind: 'import' | 'generate' } | { kind: 'identity'; id: string } | null>(null)
 
   function usage(k: SshKey): number {
     return (
@@ -60,9 +59,9 @@
 <div class="page">
   <PageHeader title="keychain" subtitle="SSH keys and reusable login identities">
     {#snippet actions()}
-      <button type="button" class="btn" onclick={() => (drawer = 'import')}>Import key</button>
-      <button type="button" class="btn" onclick={() => (editingIdentity = '')}>New identity</button>
-      <button type="button" class="btn strong" onclick={() => (drawer = 'generate')}><Plus /> Generate key</button>
+      <button type="button" class="btn" onclick={() => (drawer = { kind: 'import' })}>Import key</button>
+      <button type="button" class="btn" onclick={() => (drawer = { kind: 'identity', id: '' })}>New identity</button>
+      <button type="button" class="btn strong" onclick={() => (drawer = { kind: 'generate' })}><Plus /> Generate key</button>
     {/snippet}
   </PageHeader>
 
@@ -104,7 +103,7 @@
           <span class="type">{[i.password && 'password', key && `key: ${key.label}`].filter(Boolean).join(' · ') || 'no secret'}</span>
           <span class="used">{vault.hosts.filter((h) => h.identityId === i.id).length} hosts</span>
           <span class="actions">
-            <button type="button" class="btn small ghost" onclick={() => (editingIdentity = i.id)}>edit</button>
+            <button type="button" class="btn small ghost" onclick={() => (drawer = { kind: 'identity', id: i.id })}>edit</button>
             <button type="button" class="btn small ghost danger" onclick={() => removeIdentity(i)}>delete</button>
           </span>
         </li>
@@ -114,13 +113,14 @@
 
 </div>
 
-{#if drawer === 'import'}
+{#if drawer?.kind === 'import'}
   <KeyImport onclose={() => (drawer = null)} />
-{:else if drawer === 'generate'}
+{:else if drawer?.kind === 'generate'}
   <KeyGenerate onclose={() => (drawer = null)} />
-{/if}
-{#if editingIdentity !== null}
-  <IdentityEditor identityId={editingIdentity} onclose={() => (editingIdentity = null)} />
+{:else if drawer?.kind === 'identity'}
+  {#key drawer.id}
+    <IdentityEditor identityId={drawer.id} onclose={() => (drawer = null)} />
+  {/key}
 {/if}
 
 <style>

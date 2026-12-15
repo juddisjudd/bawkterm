@@ -1,18 +1,33 @@
 import { shell } from 'electron'
-import { existsSync, promises as fsp } from 'node:fs'
+import { promises as fsp } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { FileEntry } from '@shared/types'
 
-function windowsDrives(): FileEntry[] {
-  const drives: FileEntry[] = []
-  for (let c = 65; c <= 90; c++) {
-    const root = `${String.fromCharCode(c)}:\\`
-    if (existsSync(root)) {
-      drives.push({ name: root, path: root, kind: 'dir', linkDir: false, size: 0, mtime: 0, mode: 0 })
-    }
+const DRIVE_PROBE_MS = 1500
+
+async function probeDrive(root: string): Promise<FileEntry | null> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    const ok = await Promise.race([
+      fsp.access(root).then(
+        () => true,
+        () => false
+      ),
+      new Promise<boolean>((done) => {
+        timer = setTimeout(() => done(false), DRIVE_PROBE_MS)
+      })
+    ])
+    return ok ? { name: root, path: root, kind: 'dir', linkDir: false, size: 0, mtime: 0, mode: 0 } : null
+  } finally {
+    clearTimeout(timer)
   }
-  return drives
+}
+
+async function windowsDrives(): Promise<FileEntry[]> {
+  const roots = Array.from({ length: 26 }, (_, i) => `${String.fromCharCode(65 + i)}:\\`)
+  const found = await Promise.all(roots.map(probeDrive))
+  return found.filter((d): d is FileEntry => d !== null)
 }
 
 export const localFs = {
@@ -51,7 +66,11 @@ export const localFs = {
   },
 
   async rename(from: string, to: string): Promise<void> {
-    if (existsSync(to)) throw new Error('A file with that name already exists')
+    const caseOnly =
+      (process.platform === 'win32' || process.platform === 'darwin') && resolve(from).toLowerCase() === resolve(to).toLowerCase()
+    if (!caseOnly && (await fsp.lstat(to).then(() => true, () => false))) {
+      throw new Error('A file with that name already exists')
+    }
     await fsp.rename(from, to)
   },
 

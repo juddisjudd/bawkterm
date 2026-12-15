@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder'
 import type { Client } from 'ssh2'
 import type { ConnectTarget, ContainerInfo, ContainerStats, DockerAction, DockerCommand, SessionEvent } from '@shared/types'
 import type { Prompter, Send } from './prompts'
@@ -8,6 +9,7 @@ interface Session {
   abort: AbortController
   conn?: Connection
   docker: string
+  closed?: boolean
 }
 
 interface ExecResult {
@@ -25,30 +27,40 @@ function exec(client: Client, command: string): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
     client.exec(command, (err, stream) => {
       if (err) return reject(err)
+      const outDecoder = new StringDecoder('utf8')
+      const errDecoder = new StringDecoder('utf8')
       let stdout = ''
       let stderr = ''
-      const timer = setTimeout(() => {
-        stream.close()
-        reject(new Error('The server took too long to answer'))
-      }, EXEC_TIMEOUT)
-      const guard = (): void => {
-        if (stdout.length + stderr.length <= MAX_OUTPUT) return
+      let bytes = 0
+      let settled = false
+      const fail = (reason: Error): void => {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
-        stream.close()
-        reject(new Error('The server sent too much output'))
+        stream.destroy()
+        reject(reason)
       }
+      const timer = setTimeout(() => fail(new Error('The server took too long to answer')), EXEC_TIMEOUT)
       stream.on('data', (d: Buffer) => {
-        stdout += d.toString('utf8')
-        guard()
+        if (settled) return
+        bytes += d.length
+        if (bytes > MAX_OUTPUT) return fail(new Error('The server sent too much output'))
+        stdout += outDecoder.write(d)
       })
       stream.stderr.on('data', (d: Buffer) => {
-        stderr += d.toString('utf8')
-        guard()
+        if (settled) return
+        bytes += d.length
+        if (bytes > MAX_OUTPUT) return fail(new Error('The server sent too much output'))
+        stderr += errDecoder.write(d)
       })
       let code = 0
       stream.on('exit', (exitCode: number | null) => (code = exitCode ?? 0))
       stream.on('close', () => {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
+        stdout += outDecoder.end()
+        stderr += errDecoder.end()
         resolve({ code, stdout, stderr })
       })
     })
@@ -99,9 +111,12 @@ export class DockerSessions {
         signal: session.abort.signal,
         onProgress: (message) => this.status(sessionId, 'connecting', message)
       })
+      if (session.closed || this.sessions.get(sessionId) !== session) throw new CancelledError()
       const version = await this.detect(session.conn.client, session)
+      if (session.closed || this.sessions.get(sessionId) !== session) throw new CancelledError()
       session.conn.client.on('close', () => {
         if (this.sessions.get(sessionId) === session) {
+          session.closed = true
           this.sessions.delete(sessionId)
           this.status(sessionId, 'closed', 'Connection lost', true)
         }
@@ -110,9 +125,9 @@ export class DockerSessions {
       return { title: session.conn.label, version }
     } catch (err) {
       if (session.conn) closeConnection(session.conn)
-      this.sessions.delete(sessionId)
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
       const message = err instanceof CancelledError ? 'Cancelled' : (err as Error).message
-      this.status(sessionId, err instanceof CancelledError ? 'closed' : 'error', message)
+      if (!session.closed) this.status(sessionId, err instanceof CancelledError ? 'closed' : 'error', message)
       throw new Error(message)
     }
   }
@@ -175,6 +190,7 @@ export class DockerSessions {
   close(sessionId: string): void {
     const session = this.sessions.get(sessionId)
     if (!session) return
+    session.closed = true
     this.sessions.delete(sessionId)
     this.prompter.cancelSession(sessionId)
     session.abort.abort()

@@ -14,6 +14,7 @@
   let busy = $state(false)
 
   async function save(): Promise<void> {
+    if (busy) return
     const command = snippet.command.replace(/\r\n/g, '\n').replace(/\n+$/, '')
     if (!command.trim()) {
       app.toast('Command is required', 'error')
@@ -47,7 +48,12 @@
       bind:value={snippet.command}
       placeholder="sudo systemctl restart nginx"
       spellcheck="false"
-      onkeydown={(e) => e.key === 'Enter' && mod(e) && save()}
+      onkeydown={(e) => {
+        if (e.key === 'Enter' && mod(e)) {
+          e.preventDefault()
+          void save()
+        }
+      }}
     ></textarea>
     <span class="hint">Multiple lines run in order. {MOD}+Enter saves.</span>
   </label>

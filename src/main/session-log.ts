@@ -82,7 +82,9 @@ export class SessionLogs {
       const started = new Date()
       const file = join(folder, `${name.replace(UNSAFE, '_').slice(0, 80) || 'session'} ${stamp(started)}.log`)
       const stream = createWriteStream(file, { flags: 'a', mode: 0o600 })
-      stream.on('error', () => this.logs.delete(sessionId))
+      stream.on('error', () => {
+        if (this.logs.get(sessionId)?.stream === stream) this.logs.delete(sessionId)
+      })
       stream.write(`--- ${name}, ${started.toLocaleString()} ---\n`)
       this.logs.set(sessionId, { stream, text: new PlainText() })
     } catch {

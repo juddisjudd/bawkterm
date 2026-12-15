@@ -13,9 +13,9 @@ export function isEncryptedKeyError(err: Error): boolean {
   return /encrypted|passphrase|decrypt/i.test(err.message)
 }
 
-export function parsePrivateKey(pem: string, passphrase?: string): ParsedKey | Error {
+export async function parsePrivateKey(pem: string, passphrase?: string): Promise<ParsedKey | Error> {
   if (isPpk(pem)) {
-    const openssh = ppkToOpenSsh(pem, passphrase)
+    const openssh = await ppkToOpenSsh(pem, passphrase)
     return openssh instanceof Error ? openssh : parsePrivateKey(openssh)
   }
   const parsed = utils.parseKey(pem, passphrase || undefined)
@@ -53,21 +53,21 @@ function lockedPpk(label: string, privateKey: string): KeyFields {
   }
 }
 
-export function describeKey(req: KeyImportRequest, allowLocked = false): KeyFields {
+export async function describeKey(req: KeyImportRequest, allowLocked = false): Promise<KeyFields> {
   const privateKey = req.privateKey.replace(/\r\n/g, '\n').trim() + '\n'
   // a PuTTY key that opens is stored as OpenSSH, so connecting never pays for its key derivation again
   if (isPpk(privateKey)) {
-    const openssh = ppkToOpenSsh(privateKey, req.passphrase)
+    const openssh = await ppkToOpenSsh(privateKey, req.passphrase)
     if (!(openssh instanceof Error)) return describeKey({ ...req, privateKey: openssh, passphrase: '' }, allowLocked)
     if (!isEncryptedKeyError(openssh)) throw new Error(`Unreadable key: ${openssh.message}`)
     if (!allowLocked) throw new Error(lockedMessage(req.passphrase))
     return lockedPpk(req.label, privateKey)
   }
-  const bare = parsePrivateKey(privateKey)
+  const bare = await parsePrivateKey(privateKey)
   const encrypted = bare instanceof Error && isEncryptedKeyError(bare)
   if (bare instanceof Error && !encrypted) throw new Error(`Unreadable key: ${bare.message}`)
 
-  const parsed = encrypted ? parsePrivateKey(privateKey, req.passphrase) : bare
+  const parsed = encrypted ? await parsePrivateKey(privateKey, req.passphrase) : bare
   if (parsed instanceof Error) {
     if (!allowLocked) throw new Error(lockedMessage(req.passphrase))
     return {
@@ -96,30 +96,35 @@ export function describeKey(req: KeyImportRequest, allowLocked = false): KeyFiel
 
 export async function readKeyFile(file: string): Promise<KeyFields> {
   if ((await fsp.stat(file)).size > MAX_KEY_FILE) throw new Error('the file is too large to be a private key')
-  const fields = describeKey({ label: '', privateKey: await fsp.readFile(file, 'utf8'), passphrase: '' }, true)
+  const fields = await describeKey({ label: '', privateKey: await fsp.readFile(file, 'utf8'), passphrase: '' }, true)
   return fields.type === 'encrypted' ? { ...fields, label: basename(file) } : fields
 }
 
 export const sameKey = (a: KeyFields, b: KeyFields): boolean =>
   (!!b.fingerprint && a.fingerprint === b.fingerprint) || a.privateKey === b.privateKey
 
-export function generateKey(req: KeyGenRequest): KeyImportRequest {
+export async function generateKey(req: KeyGenRequest): Promise<KeyImportRequest> {
   const opts = {
     comment: req.comment || undefined,
     passphrase: req.passphrase || undefined,
     cipher: req.passphrase ? 'aes256-ctr' : undefined
   }
-  const pair = (() => {
+  const pair = await new Promise<{ private: string }>((resolve, reject) => {
+    const done = (err: Error | null, res: { private: string }): void => (err ? reject(err) : resolve(res))
     switch (req.type) {
       case 'ed25519':
-        return utils.generateKeyPairSync('ed25519', opts)
+        utils.generateKeyPair('ed25519', opts, done)
+        break
       case 'rsa-4096':
-        return utils.generateKeyPairSync('rsa', { ...opts, bits: 4096 })
+        utils.generateKeyPair('rsa', { ...opts, bits: 4096 }, done)
+        break
       case 'ecdsa-256':
-        return utils.generateKeyPairSync('ecdsa', { ...opts, bits: 256 })
+        utils.generateKeyPair('ecdsa', { ...opts, bits: 256 }, done)
+        break
       case 'ecdsa-521':
-        return utils.generateKeyPairSync('ecdsa', { ...opts, bits: 521 })
+        utils.generateKeyPair('ecdsa', { ...opts, bits: 521 }, done)
+        break
     }
-  })()
+  })
   return { label: req.label, privateKey: pair.private, passphrase: req.passphrase }
 }

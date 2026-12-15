@@ -128,7 +128,7 @@
         {/if}
         <div class="body">
           {#if isTerminal(tab)}
-            <TerminalView {tab} active={app.active === tab.id} />
+            <TerminalView {tab} active={app.active === tab.id} visible={app.active === tab.id || !!rect} />
           {:else if tab.kind === 'sftp'}
             <SftpView {tab} />
           {:else if tab.edit?.sqlite}

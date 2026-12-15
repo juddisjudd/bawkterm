@@ -108,7 +108,7 @@ export function cleanHost(v: unknown): Host {
     agentForward: bool(h.agentForward ?? false, 'agent forwarding setting'),
     legacyAlgorithms: bool(h.legacyAlgorithms ?? false, 'legacy algorithms setting'),
     jumpHostId: id(h.jumpHostId ?? '', 'jump host'),
-    tags: list(h.tags ?? [], 'tags', 64, (t) => line(t, 'tag', 64)),
+    tags: [...new Set(list(h.tags ?? [], 'tags', 64, (t) => line(t, 'tag', 64)).filter(Boolean))],
     notes: text(h.notes ?? '', 'notes', 20_000),
     createdAt: time(h.createdAt ?? 0),
     updatedAt: time(h.updatedAt ?? 0),

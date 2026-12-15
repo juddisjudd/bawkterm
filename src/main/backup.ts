@@ -100,10 +100,17 @@ export async function restoreBackup(vault: Vault, backup: Contents): Promise<Imp
   let identities = 0
   let snippets = 0
   await vault.mutate((d) => {
+    const now = Date.now()
     const ids = new Map<string, string>()
     const remap = (id: string): string => (id ? (ids.get(id) ?? id) : '')
+    const revive = (rkey: string, at: number): number => {
+      const stamp = Math.max(at, now, (d.sync.tombstones[rkey] ?? 0) + 1)
+      delete d.sync.tombstones[rkey]
+      return stamp
+    }
 
     const merge = <T extends { id: string; updatedAt: number }>(
+      kind: string,
       mine: T[],
       item: T,
       duplicate: (existing: T) => boolean,
@@ -112,7 +119,7 @@ export async function restoreBackup(vault: Vault, backup: Contents): Promise<Imp
       const same = mine.findIndex((m) => m.id === item.id)
       if (same >= 0) {
         if (item.updatedAt <= mine[same].updatedAt) return 'kept'
-        mine[same] = item
+        mine[same] = { ...item, updatedAt: revive(`${kind}:${item.id}`, item.updatedAt) }
         return 'updated'
       }
       const twin = mine.find(duplicate)
@@ -121,33 +128,35 @@ export async function restoreBackup(vault: Vault, backup: Contents): Promise<Imp
         summary.skipped.push(`${describe}: already in the vault`)
         return 'kept'
       }
-      mine.push(item)
+      mine.push({ ...item, updatedAt: revive(`${kind}:${item.id}`, item.updatedAt) })
       return 'added'
     }
 
     for (const k of backup.keys) {
       const dup = (m: SshKey): boolean => (!!k.fingerprint && m.fingerprint === k.fingerprint) || m.privateKey === k.privateKey
-      if (merge(d.keys, k, dup, `key ${k.label}`) === 'added') summary.keys++
+      if (merge('key', d.keys, k, dup, `key ${k.label}`) === 'added') summary.keys++
     }
     const known = (items: { id: string }[], id: string): string => (items.some((x) => x.id === id) ? id : '')
     for (const i of backup.identities) {
       const identity = { ...i, keyId: known(d.keys, remap(i.keyId)) }
-      if (merge(d.identities, identity, () => false, `identity ${i.label}`) === 'added') identities++
+      if (merge('identity', d.identities, identity, () => false, `identity ${i.label}`) === 'added') identities++
     }
-    const placed: Host[] = []
+    const placedIds = new Set<string>()
     for (const h of backup.hosts) {
       const host = { ...h, keyId: known(d.keys, remap(h.keyId)), identityId: known(d.identities, remap(h.identityId)) }
-      const result = merge(d.hosts, host, (m) => sameServer(m, host), h.label || h.address)
+      const result = merge('host', d.hosts, host, (m) => sameServer(m, host), h.label || h.address)
       if (result === 'added') summary.hosts++
-      if (result !== 'kept') placed.push(host)
+      if (result !== 'kept') placedIds.add(host.id)
     }
-    for (const host of placed) host.jumpHostId = known(d.hosts, remap(host.jumpHostId))
+    for (const host of d.hosts) {
+      if (placedIds.has(host.id)) host.jumpHostId = known(d.hosts, remap(host.jumpHostId))
+    }
     for (const s of backup.snippets) {
-      if (merge(d.snippets, s, () => false, `snippet ${s.label}`) === 'added') snippets++
+      if (merge('snippet', d.snippets, s, () => false, `snippet ${s.label}`) === 'added') snippets++
     }
     for (const k of backup.knownHosts) {
       const current = d.knownHosts.find((m) => m.host === k.host && m.keyType === k.keyType)
-      if (!current) d.knownHosts.push(k)
+      if (!current) d.knownHosts.push({ ...k, addedAt: revive(`known:${k.host}|${k.keyType}`, k.addedAt) })
       else if (current.fingerprint !== k.fingerprint) summary.skipped.push(`${k.host}: kept the host key you trust now`)
     }
   })

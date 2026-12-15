@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { argon2d, argon2i, argon2id } from '@noble/hashes/argon2.js'
+import { argon2dAsync, argon2iAsync, argon2idAsync } from '@noble/hashes/argon2.js'
 
 // Reads PuTTY .ppk keys (format 2 and 3) and rewrites them as unencrypted OpenSSH keys, which ssh2 can parse.
 
@@ -7,7 +7,7 @@ const MAX_LINES = 512
 const MAX_ARGON2_MEMORY = 256 * 1024
 // Electron's BoringSSL has no Argon2, so it runs in JavaScript: PuTTY's default costs about 0.4 s, this cap 16 times that
 const MAX_ARGON2_WORK = 16 * 8192 * 21
-const ARGON2 = { Argon2d: argon2d, Argon2i: argon2i, Argon2id: argon2id } as const
+const ARGON2 = { Argon2d: argon2dAsync, Argon2i: argon2iAsync, Argon2id: argon2idAsync } as const
 
 interface PpkFile {
   version: 2 | 3
@@ -95,7 +95,7 @@ function sha1(...parts: (Buffer | string)[]): Buffer {
   return h.digest()
 }
 
-function secrets(file: PpkFile, passphrase: string): { cipherKey?: Buffer; iv?: Buffer; macKey: Buffer } {
+async function secrets(file: PpkFile, passphrase: string): Promise<{ cipherKey?: Buffer; iv?: Buffer; macKey: Buffer }> {
   const pass = Buffer.from(passphrase, 'utf8')
   if (file.version === 2) {
     const macKey = sha1('putty-private-key-file-mac-key', file.encryption === 'none' ? '' : pass)
@@ -105,7 +105,7 @@ function secrets(file: PpkFile, passphrase: string): { cipherKey?: Buffer; iv?: 
   }
   if (!file.argon2) return { macKey: Buffer.alloc(0) }
   const { derive, memory, passes, parallelism, salt } = file.argon2
-  const out = Buffer.from(derive(pass, salt, { t: passes, m: memory, p: parallelism, dkLen: 80 }))
+  const out = Buffer.from(await derive(pass, salt, { t: passes, m: memory, p: parallelism, dkLen: 80 }))
   return { cipherKey: out.subarray(0, 32), iv: out.subarray(32, 48), macKey: out.subarray(48, 80) }
 }
 
@@ -166,7 +166,7 @@ export function ppkPublic(text: string): { type: string; blob: Buffer; comment: 
 }
 
 // errors mention "encrypted" or "passphrase" so callers treat them like ssh2's own locked-key errors
-export function ppkToOpenSsh(text: string, passphrase = ''): string | Error {
+export async function ppkToOpenSsh(text: string, passphrase = ''): Promise<string | Error> {
   let file: PpkFile
   try {
     file = parseFile(text)
@@ -175,7 +175,13 @@ export function ppkToOpenSsh(text: string, passphrase = ''): string | Error {
   }
   const encrypted = file.encryption !== 'none'
   if (encrypted && !passphrase) return new Error('This PuTTY key is encrypted. Enter its passphrase.')
-  const { cipherKey, iv, macKey } = secrets(file, passphrase)
+  let derived: { cipherKey?: Buffer; iv?: Buffer; macKey: Buffer }
+  try {
+    derived = await secrets(file, passphrase)
+  } catch (err) {
+    return err instanceof Error ? err : damaged('key derivation')
+  }
+  const { cipherKey, iv, macKey } = derived
   let privateBlob = file.privateBlob
   if (cipherKey && iv) {
     if (privateBlob.length % 16) return damaged('private data length')

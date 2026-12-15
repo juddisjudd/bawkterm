@@ -85,6 +85,10 @@ function race(addresses: LookupAddress[], port: number, { timeoutMs, signal }: O
       stagger = setTimeout(start, STAGGER_MS)
     }
 
+    if (signal?.aborted) {
+      finish(signal.reason)
+      return
+    }
     signal?.addEventListener('abort', onAbort, { once: true })
     start()
   })
@@ -93,6 +97,7 @@ function race(addresses: LookupAddress[], port: number, { timeoutMs, signal }: O
 export async function openTcp(host: string, port: number, options: OpenOptions): Promise<Socket> {
   options.signal?.throwIfAborted()
   const addresses = await resolveHost(host, options)
+  options.signal?.throwIfAborted()
   if (!addresses.length) throw failure(`${host} has no addresses`, 'ENOTFOUND')
   return race(addresses, port, options)
 }

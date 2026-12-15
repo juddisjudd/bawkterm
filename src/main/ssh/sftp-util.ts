@@ -65,7 +65,9 @@ async function inChunks(size: number, work: (pos: number, len: number) => Promis
       throw err
     }
   }
-  await Promise.all(Array.from({ length: Math.min(PARALLEL, Math.ceil(size / CHUNK)) }, worker))
+  const results = await Promise.allSettled(Array.from({ length: Math.min(PARALLEL, Math.ceil(size / CHUNK)) }, worker))
+  const failure = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')
+  if (failure) throw failure.reason
 }
 
 export async function readWhole(sftp: SFTPWrapper, path: string, max: number, tooLarge: string): Promise<Buffer> {

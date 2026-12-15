@@ -2,15 +2,16 @@
   import { app } from '$lib/state.svelte'
 
   let el = $state<HTMLDivElement>()
+  let pos = $state({ x: 0, y: 0 })
 
-  const position = $derived.by(() => {
+  $effect(() => {
     const menu = app.menu
-    if (!menu) return { x: 0, y: 0 }
-    const width = 200
-    const height = menu.items.length * 30
-    return {
-      x: Math.min(menu.x, window.innerWidth - width - 8),
-      y: Math.min(menu.y, window.innerHeight - height - 8)
+    if (!menu) return
+    const width = el?.offsetWidth || 200
+    const height = el?.offsetHeight || menu.items.length * 30
+    pos = {
+      x: Math.max(8, Math.min(menu.x, window.innerWidth - width - 8)),
+      y: Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))
     }
   })
 
@@ -26,7 +27,7 @@
 />
 
 {#if app.menu}
-  <div class="menu" role="menu" bind:this={el} style:left="{position.x}px" style:top="{position.y}px">
+  <div class="menu" role="menu" bind:this={el} style:left="{pos.x}px" style:top="{pos.y}px">
     {#each app.menu.items as item, i (i)}
       {#if item === 'sep'}
         <div class="sep"></div>
@@ -81,6 +82,9 @@
     position: fixed;
     z-index: 150;
     min-width: 200px;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     border: 1px solid var(--border-weak);
     border-radius: var(--radius);

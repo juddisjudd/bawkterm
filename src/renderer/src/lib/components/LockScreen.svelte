@@ -20,6 +20,7 @@
   onMount(() => void app.refreshUnlock())
 
   async function finish(open: () => Promise<VaultData>): Promise<void> {
+    if (busy) return
     error = ''
     busy = true
     try {
@@ -42,6 +43,7 @@
 
   async function submit(e: SubmitEvent): Promise<void> {
     e.preventDefault()
+    if (busy || !password) return
     error = ''
     if (creating && password !== confirm) {
       error = 'The two passwords do not match.'

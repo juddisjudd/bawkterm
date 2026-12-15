@@ -215,13 +215,22 @@ export class Vault {
     if (this.exists) throw new Error('A vault already exists')
     if (password.length < MIN_PASSWORD) throw new Error(`Use at least ${MIN_PASSWORD} characters`)
     const kdf = newKdf()
-    this.key = randomBytes(32)
+    const key = randomBytes(32)
     const derived = await deriveKey(password, kdf)
-    this.passwordLock = { kdf, key: wrapKey(derived, this.key, 'password') }
+    const passwordLock = { kdf, key: wrapKey(derived, key, 'password') }
     derived.fill(0)
-    this.data = emptyVault()
-    await this.persist()
-    await this.setRemember(remember)
+    const rememberBlob = remember ? await this.sealRemember(key) : null
+    const data = emptyVault()
+    try {
+      await this.persistState(key, passwordLock, data)
+      if (rememberBlob) await writeFileAtomic(this.rememberFile, rememberBlob)
+    } catch (err) {
+      key.fill(0)
+      throw err
+    }
+    this.key = key
+    this.passwordLock = passwordLock
+    this.data = data
     this.emit()
     return this.data
   }
@@ -230,21 +239,53 @@ export class Vault {
     const file = await this.readFile()
     if (file.version === 1) {
       await this.openLegacy(file, await deriveKey(password, file.kdf))
-    } else {
-      let key: Buffer
-      const derived = await deriveKey(password, file.password.kdf)
-      try {
-        key = unwrapKey(derived, file.password.key, 'password')
-      } catch {
-        throw new Error('Wrong master password')
-      } finally {
-        derived.fill(0)
+      if (remember) {
+        try {
+          await this.setRemember(true)
+        } catch (err) {
+          this.lock()
+          throw err
+        }
+      } else {
+        await this.setRemember(false)
       }
-      this.openWithKey(file, key)
+      this.emit()
+      return this.data!
     }
-    await this.setRemember(remember)
+    let key: Buffer
+    const derived = await deriveKey(password, file.password.kdf)
+    try {
+      key = unwrapKey(derived, file.password.key, 'password')
+    } catch {
+      throw new Error('Wrong master password')
+    } finally {
+      derived.fill(0)
+    }
+    let plaintext: Buffer
+    try {
+      plaintext = decrypt(key, file, DATA_AAD)
+    } catch {
+      key.fill(0)
+      throw new Error('This unlock method no longer matches the vault')
+    }
+    try {
+      if (remember) {
+        const blob = await this.sealRemember(key)
+        await writeFileAtomic(this.rememberFile, blob)
+      } else {
+        await this.setRemember(false)
+      }
+    } catch (err) {
+      plaintext.fill(0)
+      key.fill(0)
+      throw err
+    }
+    this.data = parseData(plaintext)
+    this.key?.fill(0)
+    this.key = key
+    this.passwordLock = file.password
     this.emit()
-    return this.data!
+    return this.data
   }
 
   // for unlock methods that hold their own wrapped copy of the vault key
@@ -293,15 +334,18 @@ export class Vault {
     this.emit()
   }
 
+  private async sealRemember(key: Buffer): Promise<Buffer> {
+    if (!(await osEncryptionAvailable())) throw new Error('No system keyring is available to hold the vault key')
+    return safeStorage.encryptStringAsync(key.toString('base64'))
+  }
+
   async setRemember(on: boolean): Promise<void> {
     if (!on) {
       await fs.rm(this.rememberFile, { force: true })
       return
     }
     if (!this.key) throw new Error('Vault is locked')
-    const key = this.key.toString('base64')
-    if (!(await osEncryptionAvailable())) throw new Error('No system keyring is available to hold the vault key')
-    await writeFileAtomic(this.rememberFile, await safeStorage.encryptStringAsync(key))
+    await writeFileAtomic(this.rememberFile, await this.sealRemember(this.key))
   }
 
   // a new password also gets a new vault key, so old copies of the vault file, its backup and every other
@@ -316,14 +360,28 @@ export class Vault {
     }
     const kdf = newKdf()
     const derived = await deriveKey(next, kdf)
-    const previous = this.key
-    this.key = randomBytes(32)
-    this.passwordLock = { kdf, key: wrapKey(derived, this.key, 'password') }
+    const nextKey = randomBytes(32)
+    const nextLock = { kdf, key: wrapKey(derived, nextKey, 'password') }
     derived.fill(0)
-    await this.persist()
-    await fs.copyFile(this.file, `${this.file}.bak`)
-    if (existsSync(this.rememberFile)) await this.setRemember(true)
+    if (!this.data || !this.key || !this.passwordLock) {
+      nextKey.fill(0)
+      throw new Error('Vault is locked')
+    }
+    const previous = this.key
+    try {
+      await this.persistState(nextKey, nextLock, this.data, true)
+    } catch (err) {
+      nextKey.fill(0)
+      throw err
+    }
+    if (!this.data || this.key !== previous) {
+      nextKey.fill(0)
+      throw new Error('Vault is locked')
+    }
+    this.key = nextKey
+    this.passwordLock = nextLock
     previous.fill(0)
+    if (existsSync(this.rememberFile)) await this.setRemember(true).catch(() => {})
   }
 
   async mutate<T>(fn: (data: VaultData) => T): Promise<T> {
@@ -359,6 +417,10 @@ export class Vault {
     const passwordLock = this.passwordLock
     const data = this.data
     if (!key || !passwordLock || !data) return Promise.reject(new Error('Vault is locked'))
+    return this.persistState(key, passwordLock, data)
+  }
+
+  private persistState(key: Buffer, passwordLock: VaultFileV2['password'], data: VaultData, refreshBackup = false): Promise<void> {
     const plaintext = Buffer.from(JSON.stringify(data), 'utf8')
     const file: VaultFileV2 = {
       format: 'bawkterm-vault',
@@ -369,7 +431,10 @@ export class Vault {
     }
     plaintext.fill(0)
     const sealed = JSON.stringify(file)
-    this.writing = this.writing.catch(() => {}).then(() => writeFileAtomic(this.file, sealed, existsSync(this.file)))
+    this.writing = this.writing.catch(() => {}).then(async () => {
+      await writeFileAtomic(this.file, sealed, !refreshBackup && existsSync(this.file))
+      if (refreshBackup) await fs.copyFile(this.file, `${this.file}.bak`)
+    })
     return this.writing
   }
 }

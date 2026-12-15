@@ -105,8 +105,9 @@ export function winscpFromRegistry(tree: RegTree): Scan {
 }
 
 export async function scanWinscp(): Promise<Scan> {
+  if (process.platform !== 'win32') return { hosts: [], skipped: [] }
   const fromRegistry = winscpFromRegistry(await readRegistry(WINSCP_KEY))
-  if (!existsSync(winscpIni())) return fromRegistry
+  if (!process.env.APPDATA || !existsSync(winscpIni())) return fromRegistry
   const fromIni = winscpFromIni(decodeText(await fsp.readFile(winscpIni())))
   return { hosts: [...fromRegistry.hosts, ...fromIni.hosts], skipped: [...fromRegistry.skipped, ...fromIni.skipped] }
 }

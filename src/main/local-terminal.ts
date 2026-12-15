@@ -22,7 +22,7 @@ interface Shell extends LocalShell {
 
 interface Session {
   id: string
-  pty: IPty
+  pty?: IPty
   unacked: number
   paused: boolean
   queue: Buffer[]
@@ -126,8 +126,12 @@ export class LocalTerminals {
 
   async open(sessionId: string, shellId: string, cols: number, rows: number): Promise<void> {
     this.close(sessionId)
+    const session: Session = { id: sessionId, unacked: 0, paused: false, queue: [], flushScheduled: false, closed: false }
+    this.sessions.set(sessionId, session)
     const shell = (await this.shells()).find((s) => s.id === shellId)
+    if (session.closed || this.sessions.get(sessionId) !== session) return
     if (!shell) {
+      this.sessions.delete(sessionId)
       this.status(sessionId, 'error', 'That shell is not available on this computer')
       throw new Error('That shell is not available on this computer')
     }
@@ -136,14 +140,23 @@ export class LocalTerminals {
     try {
       // loaded on first use, so a broken native module only breaks local terminals, never the app's start
       const { spawn } = await import('node-pty')
+      if (session.closed || this.sessions.get(sessionId) !== session) return
       pty = spawn(shell.file, shell.args, { name: 'xterm-256color', cols, rows, cwd: homedir(), env: shellEnv() })
     } catch (err) {
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
       const message = `Could not start ${shell.name}: ${(err as Error).message}`
-      this.status(sessionId, 'error', message)
+      if (!session.closed) this.status(sessionId, 'error', message)
       throw new Error(message)
     }
-    const session: Session = { id: sessionId, pty, unacked: 0, paused: false, queue: [], flushScheduled: false, closed: false }
-    this.sessions.set(sessionId, session)
+    if (session.closed || this.sessions.get(sessionId) !== session) {
+      try {
+        pty.kill()
+      } catch {
+        // already exited
+      }
+      return
+    }
+    session.pty = pty
     pty.onData((data) => this.push(session, Buffer.from(data, 'utf8')))
     const exited = new Promise<void>((resolve) =>
       pty.onExit(({ exitCode }) => {
@@ -158,18 +171,19 @@ export class LocalTerminals {
   }
 
   private push(session: Session, chunk: Buffer): void {
+    if (session.closed) return
     this.logs.write(session.id, chunk)
     session.queue.push(chunk)
     session.unacked += chunk.length
     if (!session.paused && session.unacked > HIGH_WATER) {
       session.paused = true
-      session.pty.pause()
+      session.pty?.pause()
     }
     if (session.flushScheduled) return
     session.flushScheduled = true
     setImmediate(() => {
       session.flushScheduled = false
-      if (!session.queue.length) return
+      if (session.closed || !session.queue.length) return
       const data = session.queue.length === 1 ? session.queue[0] : Buffer.concat(session.queue)
       session.queue = []
       this.send('pty:data', session.id, new Uint8Array(data))
@@ -179,18 +193,19 @@ export class LocalTerminals {
   private finish(session: Session, message: string): void {
     if (session.closed) return
     session.closed = true
+    session.queue = []
     this.logs.close(session.id)
-    this.sessions.delete(session.id)
+    if (this.sessions.get(session.id) === session) this.sessions.delete(session.id)
     this.status(session.id, 'closed', message)
   }
 
   write(sessionId: string, data: string): void {
-    this.sessions.get(sessionId)?.pty.write(data)
+    this.sessions.get(sessionId)?.pty?.write(data)
   }
 
   resize(sessionId: string, cols: number, rows: number): void {
     const session = this.sessions.get(sessionId)
-    if (session && cols > 0 && rows > 0) session.pty.resize(cols, rows)
+    if (session?.pty && cols > 0 && rows > 0) session.pty.resize(cols, rows)
   }
 
   ack(sessionId: string, bytes: number): void {
@@ -199,7 +214,7 @@ export class LocalTerminals {
     session.unacked = Math.max(0, session.unacked - bytes)
     if (session.paused && session.unacked < LOW_WATER) {
       session.paused = false
-      session.pty.resume()
+      session.pty?.resume()
     }
   }
 
@@ -208,7 +223,7 @@ export class LocalTerminals {
     if (!session) return
     this.finish(session, 'Closed')
     try {
-      session.pty.kill()
+      session.pty?.kill()
     } catch {
       // the shell already exited
     }

@@ -28,16 +28,19 @@ function endpoint(spec: string): Pick<QuickArgs, 'address' | 'username' | 'port'
 
 // reads the line the way ssh reads its arguments: options, the server, then a command to run there
 export function parseQuick(text: string): QuickArgs {
-  const words = (text.match(WORD) ?? []).map((w) => w.replace(/"([^"]*)"|'([^']*)'/g, '$1$2'))
-  if (words[0] === 'ssh') words.shift()
+  const tokens = [...text.matchAll(WORD)].map((m) => ({
+    value: m[0].replace(/"([^"]*)"|'([^']*)'/g, '$1$2'),
+    index: m.index ?? 0
+  }))
+  if (tokens[0]?.value === 'ssh') tokens.shift()
   const q: QuickArgs = { address: '', username: '', agentForward: false, command: '' }
   let user = ''
   let port: number | undefined
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i]
+  for (let i = 0; i < tokens.length; i++) {
+    const word = tokens[i].value
     if (!word.startsWith('-')) {
       if (q.address) {
-        q.command = words.slice(i).join(' ')
+        q.command = text.slice(tokens[i].index).trim()
         break
       }
       Object.assign(q, endpoint(word))
@@ -49,7 +52,7 @@ export function parseQuick(text: string): QuickArgs {
       continue
     }
     if (!option || !VALUE_OPTIONS.includes(option)) throw new Error(`${word} is not supported. ${USAGE}`)
-    const value = word.length > 2 ? word.slice(2) : words[++i]
+    const value = word.length > 2 ? word.slice(2) : tokens[++i]?.value
     if (!value) throw new Error(`-${option} needs a value`)
     if (option === 'p') port = portOf(value)
     else if (option === 'l') user = value

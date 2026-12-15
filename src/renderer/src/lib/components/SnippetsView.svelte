@@ -1,7 +1,7 @@
 <script lang="ts">
   import Plus from '@lucide/svelte/icons/plus'
   import type { Snippet } from '@shared/types'
-  import { app, tabName } from '$lib/state.svelte'
+  import { app, isTerminal, tabName } from '$lib/state.svelte'
   import { terminalFor } from '$lib/sessions'
   import { MOD } from '$lib/keys'
   import PageHeader from './PageHeader.svelte'
@@ -9,7 +9,7 @@
 
   const vault = $derived(app.vault!)
   const list = $derived([...vault.snippets].sort((a, b) => a.label.localeCompare(b.label)))
-  const terminals = $derived(app.tabs.filter((t) => t.kind === 'ssh' && t.status === 'connected'))
+  const terminals = $derived(app.tabs.filter((t) => isTerminal(t) && t.status === 'connected'))
   let editing = $state<string | null>(null)
 
   function runIn(tabId: string, snippet: Snippet): void {
@@ -45,7 +45,10 @@
   {#if list.length}
     <ul>
       {#each list as s (s.id)}
-        <li oncontextmenu={(e) => menu(e, s)} ondblclick={() => (editing = s.id)}>
+        <li
+          oncontextmenu={(e) => menu(e, s)}
+          ondblclick={(e) => !(e.target as HTMLElement).closest('button, pre') && (editing = s.id)}
+        >
           <div class="head">
             <span class="label">{s.label}</span>
             <span class="actions">

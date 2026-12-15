@@ -19,10 +19,11 @@
   import { CwdTracker } from '$lib/cwd'
   import FilesPanel from './FilesPanel.svelte'
 
-  let { tab, active }: { tab: Tab; active: boolean } = $props()
+  let { tab, active, visible }: { tab: Tab; active: boolean; visible: boolean } = $props()
 
+  let wrapEl = $state<HTMLDivElement>()
   let el = $state<HTMLDivElement>()
-  let term: Terminal | undefined
+  let term = $state.raw<Terminal | undefined>(undefined)
   let fit: FitAddon | undefined
   let search: SearchAddon | undefined
   let fitFrame = 0
@@ -122,10 +123,11 @@
         confirmLabel: 'Paste'
       })
       if (!ok) {
-        term.focus()
+        term?.focus()
         return
       }
     }
+    if (!live || !term) return
     term.paste(text)
     term.focus()
   }
@@ -186,23 +188,14 @@
     t.loadAddon(new WebLinksAddon((e, uri) => (e.ctrlKey || e.metaKey) && window.api.app.openExternal(uri)))
     t.loadAddon(new Unicode11Addon())
     t.unicode.activeVersion = '11'
-    if (s.osc52) {
-      // remote programs may set the local clipboard, never read it, and only from the tab in front
-      const writeText = (_sel: unknown, text: string): void => {
-        if (!active || !document.hasFocus()) return
-        window.api.app.copy(text)
-        app.toast(`${tabName(tab)} copied text to your clipboard`)
-      }
-      t.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText }))
+    // remote programs may set the local clipboard, never read it, and only from the tab in front
+    const writeText = (_sel: unknown, text: string): void => {
+      if (!app.settings.osc52 || !active || !document.hasFocus()) return
+      window.api.app.copy(text)
+      app.toast(`${tabName(tab)} copied text to your clipboard`)
     }
+    t.loadAddon(new ClipboardAddon(undefined, { readText: () => '', writeText }))
     t.open(el!)
-    try {
-      const webgl = new WebglAddon()
-      webgl.onContextLoss(() => webgl.dispose())
-      t.loadAddon(webgl)
-    } catch {
-      // DOM renderer stays active when WebGL is unavailable
-    }
     fit.fit()
 
     t.attachCustomKeyEventHandler((e) => {
@@ -292,7 +285,29 @@
       stopData()
       for (const d of disposables) d.dispose()
       t.dispose()
+      term = undefined
       void io.close(tab.id)
+    }
+  })
+
+  $effect(() => {
+    const t = term
+    if (!t || !visible) return
+    let webgl: WebglAddon | undefined
+    try {
+      const addon = new WebglAddon()
+      webgl = addon
+      addon.onContextLoss(() => {
+        if (webgl === addon) webgl = undefined
+        addon.dispose()
+      })
+      t.loadAddon(addon)
+    } catch {
+      // DOM renderer stays active when WebGL is unavailable
+    }
+    return () => {
+      webgl?.dispose()
+      webgl = undefined
     }
   })
 
@@ -305,23 +320,43 @@
     })
   })
 
+  let appliedTheme = ''
   $effect(() => {
     const s = app.settings
-    if (!term) return
-    term.options.theme = colors
-    term.options.fontFamily = s.terminalFontFamily
-    term.options.fontSize = Math.max(8, s.terminalFontSize + zoom)
-    term.options.lineHeight = s.terminalLineHeight
-    term.options.cursorStyle = s.cursorStyle
-    term.options.cursorBlink = s.cursorBlink
-    term.options.scrollback = s.scrollback
-    refit()
+    const t = term
+    if (!t) return
+    const nextTheme = JSON.stringify(colors)
+    if (nextTheme !== appliedTheme) {
+      appliedTheme = nextTheme
+      t.options.theme = colors
+    }
+    const fontSize = Math.max(8, s.terminalFontSize + zoom)
+    let resized = false
+    if (t.options.fontFamily !== s.terminalFontFamily) {
+      t.options.fontFamily = s.terminalFontFamily
+      resized = true
+    }
+    if (t.options.fontSize !== fontSize) {
+      t.options.fontSize = fontSize
+      resized = true
+    }
+    if (t.options.lineHeight !== s.terminalLineHeight) {
+      t.options.lineHeight = s.terminalLineHeight
+      resized = true
+    }
+    if (t.options.cursorStyle !== s.cursorStyle) t.options.cursorStyle = s.cursorStyle
+    if (t.options.cursorBlink !== s.cursorBlink) t.options.cursorBlink = s.cursorBlink
+    if (t.options.scrollback !== s.scrollback) t.options.scrollback = s.scrollback
+    if (resized) refit()
   })
 
   $effect(() => {
     if (!active || !term) return
     app.clearBell(tab.id)
     refit()
+    if (searchOpen || app.modals.length || app.paletteOpen || app.menu) return
+    const focused = document.activeElement
+    if (focused && wrapEl?.contains(focused) && !el?.contains(focused)) return
     term.focus()
   })
 
@@ -343,7 +378,7 @@
   })
 </script>
 
-<div class="with-files">
+<div class="with-files" bind:this={wrapEl}>
   <div class="terminal-view" style:background={colors.background}>
     <div class="xterm-host" bind:this={el}></div>
 

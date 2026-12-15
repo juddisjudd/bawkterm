@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { Compartment, EditorState } from '@codemirror/state'
+  import { Compartment, EditorState, type Text } from '@codemirror/state'
   import {
     EditorView,
     crosshairCursor,
@@ -30,7 +30,9 @@
   let host = $state<HTMLDivElement>()
   let view = $state.raw<EditorView>()
   let file = $state.raw<{ bom: boolean; mtime: number; size: number } | null>(null)
-  let savedText = ''
+  let savedDoc: Text | null = null
+  let loadSeq = 0
+  let destroyed = false
   let phase = $state<'loading' | 'ready' | 'saving' | 'failed'>('loading')
   let error = $state('')
   let dirty = $state(false)
@@ -95,8 +97,7 @@
         ...(crlf ? [EditorState.lineSeparator.of('\r\n')] : []),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) {
-            const doc = u.state.doc
-            dirty = doc.length !== savedText.length || u.state.sliceDoc() !== savedText
+            dirty = !savedDoc || !u.state.doc.eq(savedDoc)
           }
           if (u.selectionSet || u.docChanged) {
             const head = u.state.selection.main.head
@@ -109,14 +110,16 @@
   }
 
   async function load(): Promise<void> {
+    const seq = ++loadSeq
     phase = 'loading'
     error = ''
     try {
       const loaded = await withSession((id) => api.sftp.readText(id, path))
+      if (destroyed || seq !== loadSeq) return
       file = { bom: loaded.bom, mtime: loaded.mtime, size: loaded.size }
       crlf = loaded.text.includes('\r\n') && !/(^|[^\r])\n/.test(loaded.text)
       const state = createState(loaded.text)
-      savedText = state.sliceDoc()
+      savedDoc = state.doc
       dirty = false
       cursor = { line: 1, col: 1 }
       if (view) view.setState(state)
@@ -126,11 +129,17 @@
       const desc = detectLanguage(name, loaded.text)
       language = desc?.name ?? 'plain text'
       if (desc) {
-        const support = await desc.load()
-        view.dispatch({ effects: language$.reconfigure(support) })
+        try {
+          const support = await desc.load()
+          if (destroyed || seq !== loadSeq || !view) return
+          view.dispatch({ effects: language$.reconfigure(support) })
+        } catch {
+          // keep plain text when a grammar chunk fails to load
+        }
       }
-      if (active) view.focus()
+      if (!destroyed && seq === loadSeq && active && view) view.focus()
     } catch (err) {
+      if (destroyed || seq !== loadSeq) return
       phase = 'failed'
       error = (err as Error).message
     }
@@ -139,10 +148,12 @@
   async function save(force = false): Promise<void> {
     if (!view || !file || phase !== 'ready') return
     const text = view.state.sliceDoc()
+    const snapshot = view.state.doc
     const current = file
     phase = 'saving'
     try {
       const res = await withSession((id) => api.sftp.writeText(id, path, text, current.bom, force ? null : { mtime: current.mtime, size: current.size }))
+      if (destroyed || !view) return
       phase = 'ready'
       if (res.conflict) {
         const answer = await app.ask({
@@ -155,14 +166,16 @@
             { id: 'reload', label: 'Reload theirs' }
           ]
         })
+        if (destroyed) return
         if (answer?.choice === 'overwrite') await save(true)
         else if (answer?.choice === 'reload') await load()
         return
       }
       file = { ...current, mtime: res.mtime, size: res.size }
-      savedText = text
-      dirty = view.state.sliceDoc() !== savedText
+      savedDoc = snapshot
+      dirty = !view.state.doc.eq(savedDoc)
     } catch (err) {
+      if (destroyed) return
       phase = 'ready'
       app.fail(err)
     }
@@ -180,7 +193,11 @@
 
   onMount(() => {
     void load()
-    return () => view?.destroy()
+    return () => {
+      destroyed = true
+      view?.destroy()
+      view = undefined
+    }
   })
 </script>
 

@@ -204,7 +204,7 @@ function algorithmsFor(r: Resolved, ctx: ConnectContext): Algorithms {
 async function unlockKey(r: Resolved, ctx: ConnectContext): Promise<ParsedKey | null> {
   const key = r.key
   if (!key) return null
-  const first = parsePrivateKey(key.privateKey, key.passphrase)
+  const first = await parsePrivateKey(key.privateKey, key.passphrase)
   if (!(first instanceof Error)) return first
   if (!isEncryptedKeyError(first)) throw new Error(`Key "${key.label}" is unreadable: ${first.message}`)
 
@@ -218,10 +218,11 @@ async function unlockKey(r: Resolved, ctx: ConnectContext): Promise<ParsedKey | 
       checkbox: key.id ? { name: 'save', label: 'Save passphrase in vault' } : undefined
     })
     if (!answer) throw new CancelledError()
-    const parsed = parsePrivateKey(key.privateKey, answer.values.passphrase)
+    const converted = isPpk(key.privateKey) ? await ppkToOpenSsh(key.privateKey, answer.values.passphrase) : null
+    if (converted instanceof Error) continue
+    const parsed = converted ? await parsePrivateKey(converted) : await parsePrivateKey(key.privateKey, answer.values.passphrase)
     if (parsed instanceof Error) continue
     if (answer.checked) {
-      const converted = isPpk(key.privateKey) ? ppkToOpenSsh(key.privateKey, answer.values.passphrase) : null
       await ctx.vault.mutate((d) => {
         const stored = d.keys.find((k) => k.id === key.id)
         if (!stored) return
@@ -273,8 +274,18 @@ function makeAuthHandler(r: Resolved, ctx: ConnectContext, hooks: AuthHooks) {
           fields: prompts.map((p, i) => ({ name: String(i), label: p.prompt.trim(), secret: !p.echo })),
           confirmLabel: 'Send'
         })
-        .then((answer) => finish(answer ? prompts.map((_, i) => answer.values[String(i)] ?? '') : []))
-        .catch(() => finish([]))
+        .then((answer) => {
+          if (!answer) {
+            hooks.abort(new CancelledError())
+            finish([])
+            return
+          }
+          finish(prompts.map((_, i) => answer.values[String(i)] ?? ''))
+        })
+        .catch(() => {
+          hooks.abort(new CancelledError())
+          finish([])
+        })
     }
   })
 
@@ -371,7 +382,8 @@ function connectOne(r: Resolved, ctx: ConnectContext, sock: Duplex): Promise<Cli
       settled = true
       disarm()
       ctx.signal.removeEventListener('abort', onAbort)
-      client.end()
+      client.destroy()
+      sock.destroy()
       reject(cancelled ? new CancelledError() : err)
     }
     const onAbort = (): void => {
@@ -438,14 +450,29 @@ function connectOne(r: Resolved, ctx: ConnectContext, sock: Duplex): Promise<Cli
   })
 }
 
-function forward(jump: Client, address: string, port: number): Promise<Duplex> {
+function forward(jump: Client, address: string, port: number, signal: AbortSignal): Promise<Duplex> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`The jump host did not open a connection to ${address}:${port}`)), READY_TIMEOUT)
-    jump.forwardOut('127.0.0.1', 0, address, port, (err, stream) => {
+    if (signal.aborted) return reject(new CancelledError())
+    let settled = false
+    const done = (err: Error | null, stream?: Duplex): void => {
+      if (settled) {
+        stream?.destroy()
+        return
+      }
+      settled = true
       clearTimeout(timer)
-      if (err) reject(err)
-      else resolve(stream)
-    })
+      signal.removeEventListener('abort', onAbort)
+      if (stream) resolve(stream)
+      else reject(err)
+    }
+    const onAbort = (): void => done(new CancelledError())
+    const timer = setTimeout(() => done(new Error(`The jump host did not open a connection to ${address}:${port}`)), READY_TIMEOUT)
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      jump.forwardOut('127.0.0.1', 0, address, port, (err, stream) => done(err ?? null, err ? undefined : stream))
+    } catch (err) {
+      done(err as Error)
+    }
   })
 }
 
@@ -476,9 +503,10 @@ export async function connect(target: ConnectTarget, ctx: ConnectContext, seen: 
     jump = await connect(r.jump, ctx, r.hostId ? [...seen, r.hostId] : seen)
     ctx.onProgress?.(`Tunnelling through ${jump.label}`)
     try {
-      sock = await forward(jump.client, r.address, r.port)
+      sock = await forward(jump.client, r.address, r.port, ctx.signal)
     } catch (err) {
       closeConnection(jump)
+      if (err instanceof CancelledError || ctx.signal.aborted) throw new CancelledError()
       throw new Error(`Jump host ${jump.label} could not reach ${r.address}:${r.port}: ${(err as Error).message}`)
     }
   } else {

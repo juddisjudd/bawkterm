@@ -37,9 +37,14 @@ export function parseCsv(text: string): string[][] {
   let row: string[] = []
   let cell = ''
   let quoted = false
-  // spreadsheets in many European locales save CSV with semicolons
+  // spreadsheets in many European locales save CSV with semicolons; .tsv files use tabs
   const first = text.split(/\r?\n/, 1)[0]
-  const delimiter = (first.match(/;/g)?.length ?? 0) > (first.match(/,/g)?.length ?? 0) ? ';' : ','
+  const counts: [string, number][] = [
+    [',', first.match(/,/g)?.length ?? 0],
+    [';', first.match(/;/g)?.length ?? 0],
+    ['\t', first.match(/\t/g)?.length ?? 0]
+  ]
+  const delimiter = counts.reduce((best, cur) => (cur[1] > best[1] ? cur : best))[0]
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
     if (quoted) {

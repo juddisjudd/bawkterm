@@ -42,7 +42,9 @@ export class Reconnector {
   }
 
   now(): void {
-    this.stop()
+    clearInterval(this.timer)
+    this.timer = undefined
+    if (this.state) this.state = { attempt: this.state.attempt, seconds: 0 }
     this.connect()
   }
 

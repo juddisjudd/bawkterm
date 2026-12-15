@@ -31,7 +31,7 @@
 
   function onkeydown(e: KeyboardEvent): void {
     lastActivity = Date.now()
-    if (!app.vault) return
+    if (!app.vault || app.modals.length) return
     const key = e.key.toLowerCase()
     if (e.ctrlKey && e.key === 'Tab') {
       e.preventDefault()

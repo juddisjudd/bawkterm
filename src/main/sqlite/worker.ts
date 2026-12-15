@@ -90,13 +90,15 @@ function fingerprint(): string {
 
 // the server copy had a -wal or -journal beside it; SQLite applies it when the pair is opened from disk
 function recover(file: Uint8Array, companion: { suffix: string; data: Uint8Array }, scratch: string): Uint8Array {
-  mkdirSync(scratch, { recursive: true })
+  mkdirSync(scratch, { recursive: true, mode: 0o700 })
   const path = join(scratch, 'db')
   try {
-    writeFileSync(path, file)
-    writeFileSync(path + companion.suffix, companion.data)
+    writeFileSync(path, file, { mode: 0o600 })
+    writeFileSync(path + companion.suffix, companion.data, { mode: 0o600 })
     const disk = new DatabaseSync(path)
     try {
+      disk.enableDefensive(true)
+      disk.exec('PRAGMA trusted_schema = OFF')
       disk.prepare('SELECT count(*) FROM sqlite_schema').get()
       if (companion.suffix === '-wal') disk.exec('PRAGMA wal_checkpoint(TRUNCATE)')
     } finally {
@@ -140,7 +142,7 @@ function tables(): DbTable[] {
   return list
     .map(({ name, type }): DbTable => {
       const counted = type === 'table' ? (db.prepare(`SELECT count(*) AS n FROM ${q(name)}`).get() as { n: number }).n : null
-      return { name, kind: type === 'view' ? 'view' : 'table', rows: counted, editable: !!shape(name).key }
+      return { name, kind: type === 'view' ? 'view' : 'table', rows: counted, editable: type === 'table' && !!shape(name).key }
     })
     .sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'table' ? -1 : 1))
 }
